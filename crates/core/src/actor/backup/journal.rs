@@ -29,6 +29,9 @@ pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
         path
     })?
     .sync_all()?;
+    // Windows has no way to sync a directory.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 fn remove(path: &Path) -> io::Result<()> {
