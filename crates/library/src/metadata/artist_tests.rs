@@ -469,7 +469,8 @@ fn failed_tag_refresh_unblocks_artist_lookup_and_ignores_the_unverified_id() {
     let evidence = || f.lib.artist_evidence(ArtistView::Person, "Artist").unwrap();
     assert!(evidence().tags_pending);
     assert!(!evidence().automatic_lookup);
-    *f.lib.inner().hooks.fail_audio_read.lock().unwrap() = Some(file);
+    *f.lib.inner().hooks.fail_audio_read.lock().unwrap() =
+        Some(crate::storage_access::comparable(&file));
     let scan = || {
         let crate::ScanStart::Started(scan) = f.lib.scan(|_| {}).unwrap() else {
             panic!("scan starts")
