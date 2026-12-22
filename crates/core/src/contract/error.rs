@@ -47,10 +47,23 @@ pub enum ErrorKind {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ErrorCode {
+    MetadataCandidateStale,
+    MetadataDisabled,
+    MetadataKeyRejected,
+    MetadataOffline,
+    MetadataMetered,
+    ProviderTimeout,
+    ProviderRateLimited,
+    ProviderUnavailable,
+    ProviderBadResponse,
     /// Cover input is not a valid supported JPEG/PNG, canonical base64, or supported dimensions.
     InvalidImage,
     /// Cover input exceeds the published image byte, pixel or edge limit.
     ImageTooLarge,
+    /// The store for online pictures has reached its own limit.
+    StorageFull,
+    /// The device itself has no room left for online metadata.
+    DeviceStorageFull,
     /// This build has no implementation for the requested cover edit representation.
     CoverEditUnsupported,
     /// An unresolved durable cover write needs trusted UI recovery before this file can be edited.
@@ -89,6 +102,7 @@ pub enum ErrorCode {
     RootNotFound,
     RootReleased,
     AlbumNotFound,
+    ArtistNotFound,
     /// Answered, expired or never issued.
     ConfirmationNotFound,
     /// Nothing (left) to undo for that revision.
@@ -247,6 +261,14 @@ impl ErrorCode {
     /// Stable error classification, also exported as x-kind on every Schema code.
     pub fn kind(self) -> ErrorKind {
         match self {
+            Self::MetadataCandidateStale => ErrorKind::Conflict,
+            Self::MetadataDisabled | Self::MetadataKeyRejected => ErrorKind::Forbidden,
+            Self::MetadataOffline
+            | Self::MetadataMetered
+            | Self::ProviderTimeout
+            | Self::ProviderRateLimited
+            | Self::ProviderUnavailable
+            | Self::ProviderBadResponse => ErrorKind::Failed,
             Self::CoverRecoveryChanged
             | Self::OutputSettingsConflict
             | Self::QueueConflict
@@ -264,6 +286,7 @@ impl ErrorCode {
             | Self::ItemNotFound
             | Self::RootNotFound
             | Self::AlbumNotFound
+            | Self::ArtistNotFound
             | Self::ConfirmationNotFound
             | Self::NothingToUndo
             | Self::EmptyContext
@@ -326,6 +349,8 @@ impl ErrorCode {
             | Self::Cancelled
             | Self::WriterStopped
             | Self::ScanPanicked
+            | Self::StorageFull
+            | Self::DeviceStorageFull
             | Self::JobBusy
             | Self::FileMissing
             | Self::FileInUse
@@ -361,6 +386,10 @@ impl ErrorCode {
 /// Structured data of an error; fields that do not apply are left out of the JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ErrorDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<i64>,
     /// `conflict`: the revision (or entry id) the request expected …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<u64>,

@@ -2,32 +2,40 @@ use super::*;
 
 // ---- reads ---
 
-/// How long the counts of a smart playlist whose query is relative to the current time
+/// How long the summary data of a smart playlist whose query is relative to the current time
 /// ([`Value::DaysAgo`]) stay cached for listings ([`summaries`], [`summary`]); a page of
 /// such a playlist always counts afresh, so its total matches its rows.
-const RELATIVE_COUNT_TTL: Duration = Duration::from_secs(60);
+const RELATIVE_STATS_TTL: Duration = Duration::from_secs(60);
 
-/// Cached `(track count, duration)` of smart playlists: running every smart query for each
-/// listing costs up to a second at 100k tracks. An entry is valid while the playlist is at
-/// the same revision (its query and limit) and the library data is at the same version.
-pub(crate) struct SmartCounts {
+/// Bound the ordered prefix used for smart playlist artwork. An arbitrary sort can still
+/// inspect the whole library, so cache the resulting covers alongside the count.
+const SMART_COVER_SCAN_LIMIT: u64 = 256;
+
+/// Cached count, duration and artwork for playlist listings. An entry is valid while the
+/// playlist revision and library data version match.
+pub(crate) struct PlaylistStatsCache {
     /// Bumped by the writer after every committed change to tracks, statistics or user
     /// data.
     data_version: Arc<AtomicU64>,
-    entries: Mutex<HashMap<PlaylistId, CachedCount>>,
+    entries: Mutex<HashMap<PlaylistId, CachedStats>>,
 }
 
-#[derive(Clone, Copy)]
-struct CachedCount {
+struct CachedStats {
     revision: u64,
     data_version: u64,
     /// Set for queries relative to the current time: when the entry stops being valid.
     expires: Option<Instant>,
-    count: u64,
-    duration_ms: u64,
+    stats: PlaylistStats,
 }
 
-impl SmartCounts {
+#[derive(Clone, Default)]
+struct PlaylistStats {
+    count: u64,
+    duration_ms: u64,
+    cover_tracks: Vec<TrackId>,
+}
+
+impl PlaylistStatsCache {
     pub fn new(data_version: Arc<AtomicU64>) -> Self {
         Self {
             data_version,
@@ -35,126 +43,160 @@ impl SmartCounts {
         }
     }
 
-    /// The cache as of now. Take it before the read transaction starts, so a count is never
+    /// The cache as of now. Take it before the read transaction starts, so a result is never
     /// filed under a newer data version than the snapshot it was computed from.
-    pub fn at_current_version(&self) -> Counts<'_> {
-        Counts {
+    pub fn at_current_version(&self) -> StatsSnapshot<'_> {
+        StatsSnapshot {
             cache: self,
             data_version: self.data_version.load(Ordering::Acquire),
         }
     }
 }
 
-/// [`SmartCounts`] at one data version.
-pub(crate) struct Counts<'a> {
-    cache: &'a SmartCounts,
+/// [`PlaylistStatsCache`] at one data version.
+pub(crate) struct StatsSnapshot<'a> {
+    cache: &'a PlaylistStatsCache,
     data_version: u64,
 }
 
-impl Counts<'_> {
-    /// `(count, duration)` of smart playlist `p` with its valid `query`.
-    fn get(&self, conn: &Connection, p: &Stored, query: &TrackQuery) -> Result<(u64, u64)> {
+impl StatsSnapshot<'_> {
+    fn get(
+        &self,
+        p: &Stored,
+        relative: bool,
+        read: impl FnOnce() -> Result<PlaylistStats>,
+    ) -> Result<PlaylistStats> {
         let lock = || self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let cached = lock().get(&p.id).copied();
-        if let Some(c) = cached
+        if let Some(c) = lock().get(&p.id)
             && c.revision == p.revision
             && c.data_version == self.data_version
             && c.expires.is_none_or(|at| Instant::now() < at)
         {
-            return Ok((c.count, c.duration_ms));
+            return Ok(c.stats.clone());
         }
-        let expires =
-            track_query::is_relative(&query.filter).then(|| Instant::now() + RELATIVE_COUNT_TTL);
-        let (count, duration_ms) =
-            track_query::count_and_duration(conn, query, p.limit.map(u64::from))?;
+        let expires = relative.then(|| Instant::now() + RELATIVE_STATS_TTL);
+        let stats = read()?;
         let mut entries = lock();
         if entries.len() >= 4096 {
-            // Purged playlists leave entries behind; there are never this many smart lists.
+            // Purged playlists leave entries behind, so bound the cache size.
             entries.clear();
         }
         entries.insert(
             p.id,
-            CachedCount {
+            CachedStats {
                 revision: p.revision,
                 data_version: self.data_version,
                 expires,
-                count,
-                duration_ms,
+                stats: stats.clone(),
             },
         );
-        Ok((count, duration_ms))
+        Ok(stats)
     }
 }
 
-/// `(count, duration)` of smart playlist `p` with its valid `query`, and the query to read
-/// its tracks with. With `fresh`, a query relative to the time is counted now, with its
-/// times pinned like the returned query, so a page read with that query agrees with the
-/// count; otherwise the count may come from the cache.
-fn smart_counts(
+fn read_smart_stats(conn: &Connection, p: &Stored, query: &TrackQuery) -> Result<PlaylistStats> {
+    let (count, duration_ms) =
+        track_query::count_and_duration(conn, query, p.limit.map(u64::from))?;
+    let cover_tracks = if count == 0 {
+        Vec::new()
+    } else {
+        // The count already respects max_tracks.
+        track_query::cover_tracks(conn, query, count.min(SMART_COVER_SCAN_LIMIT))?
+    };
+    Ok(PlaylistStats {
+        count,
+        duration_ms,
+        cover_tracks,
+    })
+}
+
+/// With `fresh`, pin relative times so the stats and a page read with the returned query
+/// agree. Otherwise, use the cache.
+fn smart_stats(
     conn: &Connection,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     p: &Stored,
     query: TrackQuery,
     fresh: bool,
-) -> Result<(u64, u64, TrackQuery)> {
-    if fresh && track_query::is_relative(&query.filter) {
+) -> Result<(PlaylistStats, TrackQuery)> {
+    let relative = track_query::is_relative(&query.filter);
+    if fresh && relative {
         let pinned = track_query::pin_time(&query, now_ms());
-        let (count, duration) =
-            track_query::count_and_duration(conn, &pinned, p.limit.map(u64::from))?;
-        return Ok((count, duration, pinned));
+        return Ok((read_smart_stats(conn, p, &pinned)?, pinned));
     }
-    let (count, duration) = counts.get(conn, p, &query)?;
-    Ok((count, duration, query))
+    let value = stats.get(p, relative, || {
+        let pinned = relative.then(|| track_query::pin_time(&query, now_ms()));
+        read_smart_stats(conn, p, pinned.as_ref().unwrap_or(&query))
+    })?;
+    Ok((value, query))
+}
+
+fn manual_stats(conn: &Connection, id: PlaylistId) -> Result<PlaylistStats> {
+    let (count, duration): (i64, i64) = conn
+        .prepare_cached(
+            "SELECT COUNT(*), COALESCE(SUM(t.duration_ms), 0)
+             FROM playlist_items i LEFT JOIN tracks t ON t.id = i.track_id
+             WHERE i.playlist_id = ?1",
+        )?
+        .query_row([id.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if count == 0 {
+        return Ok(PlaylistStats::default());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.id, t.album_key
+         FROM playlist_items i JOIN tracks t ON t.id = i.track_id
+         WHERE i.playlist_id = ?1 AND t.available = 1 AND (t.has_embedded_art OR t.has_folder_art)
+         ORDER BY i.position",
+    )?;
+    Ok(PlaylistStats {
+        count: count.max(0) as u64,
+        duration_ms: duration.max(0) as u64,
+        cover_tracks: reads::representative_covers(stmt.query([id.0])?)?,
+    })
 }
 
 /// The summary of `p`, and for a smart playlist with a valid query the query to read its
-/// tracks with (see [`smart_counts`]).
+/// tracks with (see [`smart_stats`]).
 pub(super) fn summarize(
     conn: &Connection,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     p: Stored,
     fresh: bool,
 ) -> Result<(PlaylistSummary, Option<TrackQuery>)> {
-    let (kind, track_count, duration_ms, query_error, read) = if p.smart {
+    let (kind, stats, query_error, read) = if p.smart {
         match p.query() {
             Ok(query) => {
-                let (count, duration, read) = smart_counts(conn, counts, &p, query.clone(), fresh)?;
+                let (stats, read) = smart_stats(conn, stats, &p, query.clone(), fresh)?;
                 let kind = PlaylistKind::Smart {
                     query,
                     max_tracks: p.limit,
                 };
-                (kind, count, duration, None, Some(read))
+                (kind, stats, None, Some(read))
             }
             Err(message) => {
                 let kind = PlaylistKind::Smart {
                     query: TrackQuery::default(),
                     max_tracks: p.limit,
                 };
-                (kind, 0, 0, Some(message), None)
+                (kind, PlaylistStats::default(), Some(message), None)
             }
         }
     } else {
-        let (count, duration): (i64, i64) = conn
-            .prepare_cached(
-                "SELECT COUNT(*), COALESCE(SUM(t.duration_ms), 0)
-                 FROM playlist_items i LEFT JOIN tracks t ON t.id = i.track_id
-                 WHERE i.playlist_id = ?1",
-            )?
-            .query_row([p.id.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        (
-            PlaylistKind::Manual,
-            count.max(0) as u64,
-            duration.max(0) as u64,
-            None,
-            None,
-        )
+        let read = || manual_stats(conn, p.id);
+        let value = if fresh {
+            read()?
+        } else {
+            stats.get(&p, false, read)?
+        };
+        (PlaylistKind::Manual, value, None, None)
     };
     let summary = PlaylistSummary {
         id: p.id,
         name: p.name,
         kind,
-        track_count,
-        duration_ms,
+        track_count: stats.count,
+        duration_ms: stats.duration_ms,
+        cover_tracks: stats.cover_tracks,
         revision: p.revision,
         created_at: p.created_at,
         updated_at: p.updated_at,
@@ -166,7 +208,7 @@ pub(super) fn summarize(
 
 pub(crate) fn summaries(
     conn: &Connection,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     deleted: bool,
     page: Page,
 ) -> Result<(Vec<PlaylistSummary>, u64)> {
@@ -186,18 +228,18 @@ pub(crate) fn summaries(
         .query_row([], |row| row.get(0))?;
     let list = rows
         .into_iter()
-        .map(|p| Ok(summarize(conn, counts, p, false)?.0))
+        .map(|p| Ok(summarize(conn, stats, p, false)?.0))
         .collect::<Result<_>>()?;
     Ok((list, total.max(0) as u64))
 }
 
 pub(crate) fn summary(
     conn: &Connection,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     id: PlaylistId,
 ) -> Result<Option<PlaylistSummary>> {
     stored(conn, id)?
-        .map(|p| Ok(summarize(conn, counts, p, false)?.0))
+        .map(|p| Ok(summarize(conn, stats, p, false)?.0))
         .transpose()
 }
 
@@ -206,7 +248,7 @@ pub(crate) fn summary(
 /// playlist whose stored query is unusable lists no entries (`query_error` says why).
 pub(crate) fn summary_and_items(
     conn: &Connection,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     id: PlaylistId,
     page: Page,
     tags: &[String],
@@ -215,7 +257,7 @@ pub(crate) fn summary_and_items(
         return Ok(None);
     };
     let (smart, limit) = (p.smart, p.limit);
-    let (summary, read) = summarize(conn, counts, p, true)?;
+    let (summary, read) = summarize(conn, stats, p, true)?;
     let entries = match read {
         Some(query) => smart_entries(conn, limit, &query, page, tags)?,
         None if !smart => manual_entries(conn, id, page, tags)?,
@@ -237,7 +279,7 @@ pub(super) fn limited(page: Page, limit: Option<u32>) -> Page {
 
 pub(crate) fn items(
     conn: &Connection,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     id: PlaylistId,
     page: Page,
     tags: &[String],
@@ -250,12 +292,31 @@ pub(crate) fn items(
         };
         // The total is the playlist's count (cached unless relative to the time): the
         // query runs once, for the page.
-        let (total, _, query) = smart_counts(conn, counts, &p, query, true)?;
+        let (stats, query) = smart_stats(conn, stats, &p, query, true)?;
         let entries = smart_entries(conn, p.limit, &query, page, tags)?;
-        return Ok((p.revision, entries, total));
+        return Ok((p.revision, entries, stats.count));
     }
     let total = item_count(conn, id)?.max(0) as u64;
     Ok((p.revision, manual_entries(conn, id, page, tags)?, total))
+}
+
+pub(crate) fn loudness_needed(conn: &Connection, id: PlaylistId) -> Result<bool> {
+    let playlist = stored(conn, id)?.ok_or_else(|| playlist_not_found(id))?;
+    if playlist.smart {
+        // Match paging, including its limit and empty fallback for unusable queries.
+        return match playlist.query() {
+            Ok(query) => track_query::loudness_needed(conn, &query, playlist.limit),
+            Err(_) => Ok(false),
+        };
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM playlist_items i
+         JOIN track_gain_data g ON g.track_id=i.track_id
+         WHERE i.playlist_id=?1 AND g.state='none'
+             AND NOT EXISTS (SELECT 1 FROM track_loudness_failure f WHERE f.track_id=g.track_id))",
+        )?
+        .query_row([id.0], |row| row.get(0))?)
 }
 
 /// A page of a smart playlist's tracks under its limit.

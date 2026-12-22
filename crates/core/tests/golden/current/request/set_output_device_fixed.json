@@ -1,5 +1,5 @@
 {
-  "request_id": 66,
+  "request_id": 67,
   "idempotency_key": null,
   "command": {
     "type": "set_output_device",

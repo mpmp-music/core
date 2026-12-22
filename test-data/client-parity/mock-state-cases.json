@@ -352,6 +352,51 @@
     },
     {
       "command": {
+        "entries": [
+          "$entry1"
+        ],
+        "expected_current": "$entry0",
+        "expected_revision": "$queue_revision",
+        "type": "move_after_current"
+      },
+      "expected": {
+        "current_index": 1,
+        "error": {
+          "code": "entry_not_current",
+          "kind": "conflict"
+        },
+        "queue": [
+          0,
+          1
+        ]
+      },
+      "name": "move after current rejects an anchor changed by navigation"
+    },
+    {
+      "command": {
+        "entries": [
+          "$entry0",
+          0
+        ],
+        "expected_current": "$entry1",
+        "expected_revision": "$queue_revision",
+        "type": "move_after_current"
+      },
+      "expected": {
+        "current_index": 1,
+        "error": {
+          "code": "entry_not_found",
+          "kind": "not_found"
+        },
+        "queue": [
+          0,
+          1
+        ]
+      },
+      "name": "move after current rejects a batch with a missing entry"
+    },
+    {
+      "command": {
         "at": "next",
         "expected_current": "$entry0",
         "expected_revision": "$queue_revision",

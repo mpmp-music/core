@@ -1,0 +1,21 @@
+{
+  "type": "metadata_settings",
+  "network_enabled": true,
+  "allow_metered": false,
+  "lyrics_delay_ms": 0,
+  "network_state": "unmetered",
+  "providers": [
+    {
+      "id": "theaudiodb",
+      "version": "1.0.0",
+      "capabilities": [
+        "artist_images"
+      ],
+      "needs_network": true,
+      "enabled": true,
+      "priority": 0,
+      "has_key": true,
+      "key_check": "rejected"
+    }
+  ]
+}

@@ -68,6 +68,7 @@ fn tag_edits_run_as_jobs_and_are_undone() {
         order,
         [
             "tracks_changed",
+            "playlists_changed",
             "actions_changed",
             "job_finished",
             "library_changed"

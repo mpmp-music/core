@@ -6,6 +6,15 @@ use super::*;
 /// playing). Statistics and user data are as of when it was read.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TrackInfo {
+    /// Alphabetic section of the primary sort. In other track contexts this uses title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movement: Option<String>,
     pub id: TrackId,
     /// The title tag, or the file name without extension (`title_from_file`).
     pub title: String,
@@ -69,6 +78,9 @@ pub struct TrackInfo {
     pub skip_count: u32,
     pub last_played_at_ms: Option<i64>,
     pub first_played_at_ms: Option<i64>,
+    /// Complete measured or tagged gain data for this track. Older messages default to none.
+    #[serde(default)]
+    pub gain_data: GainData,
     /// The track's ReplayGain values; left out when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_gain: Option<ReplayGainInfo>,
@@ -110,6 +122,11 @@ pub struct PlaylistSummary {
     /// Manual: all items. Smart: the query's current result, within `max_tracks`.
     pub track_count: u32,
     pub duration_ms: u64,
+    /// Track IDs for existing artwork resources, in playlist order, one per album.
+    /// Smart playlists consider up to their first 256 results.
+    #[serde(default)]
+    #[schemars(length(max = 4))]
+    pub cover_tracks: Vec<TrackId>,
     pub revision: PlaylistRevision,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -130,12 +147,25 @@ pub struct PlaylistEntry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AlbumSummary {
+    /// Alphabetic section for the primary sort. Omitted for missing keys or numeric sorts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_key: Option<String>,
+    #[serde(default)]
+    pub work_grouping: WorkGrouping,
+    #[serde(default)]
+    pub works: bool,
     /// Opaque key of the album (the `album` query and play context). It may change when
     /// tags or the grouping rules change: look it up again rather than keeping it long.
     pub key: String,
     /// Empty for the "unknown album" group of tracks without an album tag.
     pub title: String,
     pub artist: Option<String>,
+    /// The people `artist` names, to link the album to person pages: a person of that
+    /// whole name, or else the names it joins with "/" (by the rule for track credits).
+    /// Only people with an available, visible track and no placeholder name such as
+    /// Various Artists. Omitted when none is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<ArtistRef>,
     pub year: Option<i32>,
     pub track_count: u32,
     pub disc_count: u32,
@@ -144,6 +174,20 @@ pub struct AlbumSummary {
     pub art_track: Option<TrackId>,
     /// Unix ms when its first track was indexed.
     pub added_at_ms: i64,
+}
+
+/// Album-level override for classical work grouping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkGrouping {
+    #[default]
+    Auto,
+    On,
+    Off,
+    /// Decode-only fallback for a value this build does not know; never send it.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -207,6 +251,9 @@ pub enum ArtistView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ArtistSummary {
+    /// Alphabetic section for the artist name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_key: Option<String>,
     /// Opaque name identity, present in person view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,

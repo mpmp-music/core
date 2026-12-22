@@ -173,6 +173,9 @@ pub(crate) fn confirmation_summary(command: &Command, targets: &[Target]) -> Str
         n => format!("{n} files"),
     };
     match command {
+        Command::SetAlbumWorkGrouping { mode, .. } => {
+            format!("set album work grouping to {mode:?}")
+        }
         Command::EditCover { tracks, change } => {
             let image = crate::catalog::cover_change(change)
                 .ok()

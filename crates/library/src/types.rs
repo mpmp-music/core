@@ -135,6 +135,19 @@ pub struct Track {
     pub mtime_ms: i64,
 
     pub title: Option<String>,
+    /// Provider roots may store a display filename in the title column.
+    #[serde(skip)]
+    pub(crate) unverified_document_title: bool,
+    #[serde(default)]
+    pub index_key: Option<String>,
+    #[serde(skip)]
+    pub(crate) artist_index_key: Option<String>,
+    #[serde(default)]
+    pub composer: Option<String>,
+    #[serde(default)]
+    pub work: Option<String>,
+    #[serde(default)]
+    pub movement: Option<String>,
     pub artist: Option<String>,
     #[serde(default)]
     pub artists: Vec<ArtistRef>,
@@ -225,6 +238,10 @@ impl CueTrack {
 }
 
 impl Track {
+    pub fn title_from_file(&self) -> bool {
+        self.title.is_none() || self.unverified_document_title
+    }
+
     /// The title, or the file name without extension for untagged files.
     pub fn display_title(&self) -> &str {
         match &self.title {
@@ -246,11 +263,22 @@ pub(crate) fn file_stem(rel_path: &str) -> &str {
 /// An album as listed in the album grid or a search result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlbumSummary {
+    #[serde(default)]
+    pub index_key: Option<String>,
+    #[serde(default)]
+    pub work_grouping: WorkGrouping,
+    #[serde(default)]
+    pub works: bool,
     pub key: AlbumKey,
     /// Empty for an unknown album (tracks without an album tag).
     pub title: String,
     /// Album artist, [`VARIOUS_ARTISTS`] for untagged compilations, or the track artist.
     pub artist: Option<String>,
+    /// The people `artist` names: a person of that whole name, or else the names it
+    /// joins with "/" (the rule of track credits) that are people with an available,
+    /// visible track. Placeholders such as Various Artists never count.
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
     pub year: Option<i32>,
     pub track_count: u32,
     pub disc_count: u32,
@@ -273,6 +301,8 @@ pub struct Album {
 /// track artist) with counts over available tracks; matches the artists of the album grid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistSummary {
+    #[serde(default)]
+    pub index_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub name: String,
@@ -321,6 +351,39 @@ pub enum AlbumSort {
     YearDesc,
     /// Earliest indexed first.
     OldestAdded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkGrouping {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl WorkGrouping {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Self {
+        match text {
+            "on" => Self::On,
+            "off" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub key: String,
+    pub offset: u64,
 }
 
 /// A window into a result list.
@@ -517,6 +580,16 @@ pub enum SearchKind {
     Tracks,
     Albums,
     Artists,
+}
+
+/// Which track fields match a quick search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchFields {
+    /// Title, artist, album, album artist and genre.
+    #[default]
+    All,
+    /// Title and track artist.
+    Names,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -20,10 +20,17 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "shared_mixer"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 2,
       "source_rate": 44100,
@@ -69,6 +76,7 @@
       "lossless": false,
       "output_channels": 2,
       "output_format": "i16",
+      "output_latency": null,
       "output_rate": 48000,
       "reason_codes": [
         "lossy_source",
@@ -76,6 +84,12 @@
         "channels",
         "word_length"
       ],
+      "source": {
+        "decoder": {
+          "codec": "mp3",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 24,
       "source_channels": 6,
       "source_rate": 44100,
@@ -189,10 +203,17 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "shared_mixer"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 1,
       "source_rate": 44100,
@@ -260,10 +281,17 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "replay_gain"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 2,
       "source_rate": 44100,
@@ -324,10 +352,17 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "replay_gain"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 2,
       "source_rate": 44100,
@@ -388,10 +423,17 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "replay_gain"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 2,
       "source_rate": 44100,
@@ -452,11 +494,18 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "replay_gain",
         "volume"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 2,
       "source_rate": 44100,
@@ -522,10 +571,17 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "shared_mixer"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 2,
       "source_rate": 44100,
@@ -585,10 +641,17 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "volume"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 2,
       "source_rate": 44100,
@@ -644,10 +707,17 @@
       "lossless": true,
       "output_channels": 2,
       "output_format": "f32",
+      "output_latency": null,
       "output_rate": 44100,
       "reason_codes": [
         "volume"
       ],
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
       "source_bits_per_sample": 16,
       "source_channels": 2,
       "source_rate": 44100,

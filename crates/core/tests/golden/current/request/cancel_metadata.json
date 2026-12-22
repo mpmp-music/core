@@ -1,0 +1,8 @@
+{
+  "request_id": 107,
+  "idempotency_key": null,
+  "command": {
+    "type": "cancel_metadata",
+    "job": 1792500000019
+  }
+}

@@ -3,8 +3,9 @@
   "snapshot": {
     "seq": 4182,
     "contract_version": 1,
-    "contract_minor": 0,
+    "contract_minor": 2,
     "features": [
+      "artist_cover_fallback",
       "multi_artist",
       "cover_edit",
       "playback_limits",
@@ -16,18 +17,32 @@
       "cue",
       "edit_tags",
       "automatic_loudness",
+      "loudness_policy",
+      "loudness_queue",
+      "loudness_partial",
+      "loudness_needed",
       "paused_navigation",
       "track_rows",
       "album_paging",
       "search_paging",
       "enqueue_expected_current",
+      "move_after_current",
       "playlist_playback_guards",
       "release_root",
       "queue_candidates",
       "structured_signal_path",
       "job_queries",
       "action_details",
-      "scan_error_codes"
+      "scan_error_codes",
+      "library_sections",
+      "album_work_grouping",
+      "playback_lyrics",
+      "lyrics_offset",
+      "metadata_providers",
+      "metadata_candidate_preview",
+      "artist_images",
+      "metadata_custom_files",
+      "backup_restore"
     ],
     "now_ms": 3605250,
     "state": "playing",
@@ -78,6 +93,7 @@
         "skip_count": 1,
         "last_played_at_ms": 1792454400000,
         "first_played_at_ms": 1745100000000,
+        "gain_data": "tags",
         "replay_gain": {
           "track_gain_db": -7.9,
           "track_peak": 0.98,
@@ -109,7 +125,18 @@
         "share_mode": "exclusive",
         "output_device_id": "cpal:example",
         "backend": "wasapi",
-        "sample_integrity": "unverified"
+        "sample_integrity": "unverified",
+        "source": {
+          "decoder": {
+            "codec": "flac",
+            "implementation": "symphonia"
+          }
+        },
+        "output_latency": {
+          "ms": 12.5,
+          "estimated": false,
+          "buffer_frames": 240
+        }
       }
     },
     "position": {
@@ -123,7 +150,11 @@
       "entry_count": 9,
       "current_index": 1,
       "next_entry": 1792500000007,
-      "natural_next_entry": 1792500000007
+      "natural_next_entry": 1792500000007,
+      "context": {
+        "kind": "album",
+        "label": "Kites of Brass"
+      }
     },
     "shuffle": true,
     "repeat": "all",
@@ -138,6 +169,7 @@
         "fallback_preamp_db": -6.0,
         "prevent_clipping": true
       },
+      "loudness_policy": "on_import",
       "output": {
         "selection": {
           "type": "system_default"

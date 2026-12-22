@@ -1,0 +1,21 @@
+{
+  "type": "jobs",
+  "jobs": [
+    {
+      "id": 1792500000019,
+      "kind": "metadata",
+      "state": "completed",
+      "progress": {
+        "done": 1,
+        "total": 1
+      },
+      "counts": {
+        "type": "metadata",
+        "candidate_count": 1
+      }
+    }
+  ],
+  "offset": 0,
+  "total": 1,
+  "next_offset": null
+}

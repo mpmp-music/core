@@ -1,0 +1,32 @@
+{
+  "type": "safety_backups",
+  "copies": [
+    {
+      "id": "copy",
+      "created_at": 1700000000000,
+      "counts": {
+        "tracks": 1
+      },
+      "report": {
+        "version": 1,
+        "created_at": 0,
+        "counts": {},
+        "matched": 0,
+        "unmatched": 0,
+        "skipped_plays": 0,
+        "skipped_choices": 0,
+        "matched_loudness": 0,
+        "token": null,
+        "safety_id": "copy",
+        "host": null,
+        "missing": [],
+        "skipped_playlists": [],
+        "warnings": {}
+      }
+    }
+  ],
+  "pending": {
+    "safety_id": "copy",
+    "host": {}
+  }
+}

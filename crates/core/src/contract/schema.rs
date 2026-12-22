@@ -33,7 +33,7 @@ pub fn json_schema() -> serde_json::Value {
             "$schema": dialect,
             "$comment": concat!(
     "Every integer is within ±(2^53-1). Unknown enum values decode as ",
-    "\"unknown\" (core → client): a decode-only fallback, never sent. Commands ",
+    "\"unknown\" (core → client): a decode-only fallback except for unclassified LyricsScript. Commands ",
     "and queries reject unknown fields (client → core). The five roots share ",
     "the definitions in `$defs`: validate a message against its root resolved ",
     "in this document (e.g. `{\"$ref\": \"#/Request\"}`).",

@@ -1,0 +1,15 @@
+{
+  "type": "metadata_status",
+  "status": {
+    "local_plain": true,
+    "mode": "never",
+    "revision": "r7",
+    "state": "blocked",
+    "job": null,
+    "stage": null,
+    "provider": null,
+    "updated_at_ms": 1792540800000,
+    "retry_at_ms": null,
+    "error": null
+  }
+}

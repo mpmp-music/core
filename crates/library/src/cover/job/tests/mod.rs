@@ -137,7 +137,7 @@ fn alias_scan_batches(target_upsert: bool) {
             .writer
             .call(|reply| WriteCmd::Scan {
                 root_id: root,
-                batch,
+                batch: Box::new(batch),
                 reply,
             })
             .unwrap();
@@ -153,7 +153,7 @@ fn alias_scan_batches(target_upsert: bool) {
         .writer
         .call(|reply| WriteCmd::Scan {
             root_id: root,
-            batch,
+            batch: Box::new(batch),
             reply,
         })
         .unwrap();
@@ -315,7 +315,7 @@ fn counted_scan_import(count: usize, with_pending: bool) -> (usize, usize, usize
             .writer
             .call(|reply| WriteCmd::Scan {
                 root_id: source.track.root_id,
-                batch,
+                batch: Box::new(batch),
                 reply,
             })
             .unwrap();

@@ -7,6 +7,7 @@ impl Actor {
     }
 
     /// Frozen batches commit history and transitions without issuing output commands.
+    /// Return the accepted terminal entry for recovery on another stream.
     pub(super) fn reduce_engine(
         &mut self,
         event: EngineEvent,
@@ -20,6 +21,12 @@ impl Actor {
                     return None;
                 }
                 let instance = entry.0;
+                // Play numbers increase across explicit selections, including
+                // replay of the same queue entry. A queued start cannot move
+                // playback backwards. Rendered frames remain in the heard log.
+                if instance < self.playback.play_floor {
+                    return None;
+                }
                 let heard = self.playback.instances.get(&instance).cloned()?;
                 let announced = self.playback.instances.get_mut(&instance)?;
                 announced.start_announced = true;
@@ -27,6 +34,7 @@ impl Actor {
                 if heard.ended.is_some() {
                     // A late start commits rendered audio, never recovery authority.
                     if !heard.start_announced {
+                        self.log_track_start_gain(instance, &heard);
                         let path =
                             self.with_gain_stages(convert_signal_path(&signal_path), heard.gain);
                         self.emit(Event::TrackStarted {
@@ -43,7 +51,9 @@ impl Actor {
                     .as_ref()
                     .is_some_and(|p| p.instance == instance);
                 if !same {
-                    self.playback.failed_next.clear();
+                    if !heard.failed_tail {
+                        self.playback.failed_next.clear();
+                    }
                     self.playback.seek_hint.set(None);
                     // A gapless transition: the previous instance played to its end.
                     if let Some(previous) = self.playback.playing.take() {
@@ -61,7 +71,8 @@ impl Actor {
                 {
                     playing.started_at_ms = unix_ms();
                 }
-                let signal_path = convert_signal_path(&signal_path);
+                let mut signal_path = convert_signal_path(&signal_path);
+                signal_path.output_latency = self.output_latency_info();
                 if let Some(playing) = &mut self.playback.playing {
                     playing.signal_path = Some(signal_path.clone());
                 }
@@ -80,6 +91,7 @@ impl Actor {
                 }
                 let signal_path = self.with_gain_stages(signal_path, heard.gain);
                 if announce_start {
+                    self.log_track_start_gain(instance, &heard);
                     self.emit(Event::TrackStarted {
                         entry: heard.entry,
                         track: Box::new(heard.track),
@@ -89,44 +101,81 @@ impl Actor {
                 self.emit_state();
                 self.emit_position();
             }
-            EngineEvent::NextAlreadyStarted { .. } => {
-                // The engine kept the old next (it is already heard) and dropped the new
-                // one; its TrackStarted follows and sets the next again.
-                self.playback.pending_next = None;
-            }
-            EngineEvent::TrackFailed { entry, reason } => {
-                let instance = entry.0;
-                let failed = self.playback.instances.get(&instance).cloned()?;
-                if failed.ended.is_some() {
-                    return None;
-                }
-                if self.playback.pending_next == Some(instance) {
-                    // Skip it: queue what comes after it instead.
-                    self.playback.pending_next = None;
-                    self.playback.instances.get_mut(&instance)?.ended = Some(EndReason::Failed);
-                    self.next_failed(failed.entry, engine_failure_code(&reason), reason);
-                    if allow_output {
-                        self.refresh_next();
+            EngineEvent::NextAlreadyStarted { request, entry } => {
+                if allow_output && request == self.engine.latest_request() {
+                    // The worker has committed this boundary, even if the
+                    // device delay still puts the audible cursor before it.
+                    // A normal start will schedule from its new queue
+                    // position. Replacing a failed tail can already continue
+                    // gaplessly with the successor selected past the failure.
+                    let current = self.playback.playing.as_ref().map(|p| p.instance);
+                    if current == Some(entry.0)
+                        || self.playback.instances.get(&entry.0).is_some_and(|i| {
+                            i.failed_tail
+                                && self.playback.queue.upcoming() == Some(i.entry)
+                                && self
+                                    .playback
+                                    .pending_next
+                                    .is_none_or(|id| self.playback.instances[&id].entry != i.entry)
+                        })
+                    {
+                        let track = self
+                            .playback
+                            .pending_next
+                            .and_then(|id| self.playback.instances.get(&id))
+                            .map(|i| i.output_track.clone());
+                        self.engine.set_next_after(entry, track);
+                    } else {
+                        // A previous replacement may already be queued behind
+                        // this play. Withdraw it before waiting for its start.
+                        self.playback.pending_next = None;
+                        self.engine.set_next_after(entry, None);
                     }
-                } else if self
-                    .playback
-                    .playing
-                    .as_ref()
-                    .is_some_and(|p| p.instance == instance)
-                {
-                    return self.fail_current(engine_failure_code(&reason), reason, allow_output);
                 }
             }
-            EngineEvent::EndOfQueue { entry } => {
-                if self.playback.playing.as_ref()?.instance != entry.0 {
+            EngineEvent::NoAudio { entry } => {
+                return self.decoder_failed(
+                    entry.0,
+                    ErrorCode::DecodeError,
+                    "no playable audio".into(),
+                    false,
+                    allow_output,
+                );
+            }
+            EngineEvent::TrackFailed {
+                entry,
+                kind,
+                reason,
+                has_audio,
+            } => {
+                return self.decoder_failed(
+                    entry.0,
+                    engine_failure_code(kind),
+                    reason,
+                    has_audio,
+                    allow_output,
+                );
+            }
+            EngineEvent::EndOfQueue { request } => {
+                let playing = self.playback.playing.as_ref()?;
+                if request != self.engine.drain_epoch() {
                     return None;
                 }
-                if self.limits.stop_after_current
-                    == self.playback.playing.as_ref().map(|p| p.instance)
-                {
-                    self.reach_stop_limit(PlaybackLimitReason::EndOfCurrent, EndReason::Completed);
+                if self.limits.stop_after_current == Some(playing.instance) {
+                    if self.playback.instances[&playing.instance].failed_tail {
+                        self.reach_stop_limit(
+                            PlaybackLimitReason::CurrentFailed,
+                            EndReason::Failed,
+                        );
+                    } else {
+                        self.reach_stop_limit(
+                            PlaybackLimitReason::EndOfCurrent,
+                            EndReason::Completed,
+                        );
+                    }
                     return None;
                 }
+                let completed = self.current_entry();
                 self.finish_playing(EndReason::Completed, &Origin::System);
                 self.retire_session();
                 self.playback.state = PlayState::Stopped;
@@ -134,7 +183,63 @@ impl Actor {
                 self.persistence.dirty = true;
                 self.save_now();
                 self.emit_state();
+                return completed;
             }
+        }
+        None
+    }
+
+    fn decoder_failed(
+        &mut self,
+        instance: u64,
+        code: ErrorCode,
+        reason: String,
+        has_audio: bool,
+        allow_output: bool,
+    ) -> Option<EntryId> {
+        let failed = self.playback.instances.get_mut(&instance)?;
+        if failed.ended.is_some() || failed.failed_tail {
+            return None;
+        }
+        let entry = failed.entry;
+        if self
+            .playback
+            .playing
+            .as_ref()
+            .is_some_and(|p| p.instance == instance)
+        {
+            if !has_audio || !allow_output {
+                return self.fail_current(code, reason, allow_output);
+            }
+            // The ring can fill before the decoder reaches the bad packet.
+            // Preserve the same valid tail whichever notification arrived first.
+            failed.failed_tail = true;
+            if !self.playback.failed_next.contains(&entry) {
+                self.playback.failed_next.push(entry);
+            }
+            self.emit(Event::TrackFailed {
+                entry,
+                code,
+                message: reason,
+                upcoming: false,
+            });
+            self.refresh_next();
+            return None;
+        }
+        let pending = self.playback.pending_next == Some(instance);
+        if !pending && !has_audio {
+            return None;
+        }
+        failed.failed_tail = has_audio;
+        if !has_audio {
+            failed.ended = Some(EndReason::Failed);
+        }
+        if pending {
+            self.playback.pending_next = None;
+        }
+        self.next_failed(entry, code, reason);
+        if pending && allow_output {
+            self.refresh_next();
         }
         None
     }
@@ -148,6 +253,9 @@ impl Actor {
         let playing = self.playback.playing.as_ref()?;
         let entry = self.playback.instances.get(&playing.instance)?.entry;
         let limited = self.limits.stop_after_current == Some(playing.instance);
+        let remaining = self.playback.instances[&playing.instance]
+            .failure_budget
+            .saturating_sub(1);
         let deferred_start = self.playback.instances[&playing.instance].deferred_start;
         tracing::warn!("queue entry {} failed in the engine: {message}", entry.0);
         self.emit(Event::TrackFailed {
@@ -168,8 +276,8 @@ impl Actor {
         match self
             .playback
             .queue
-            .next_after(Some(entry))
-            .filter(|&e| e != entry)
+            .upcoming()
+            .filter(|&e| e != entry && remaining > 0)
         {
             Some(next) => {
                 self.play_or_skip_with_budget(
@@ -177,7 +285,7 @@ impl Actor {
                     0,
                     &Origin::System,
                     true,
-                    MAX_CONSECUTIVE_FAILURES,
+                    remaining,
                     deferred_start,
                 );
             }
@@ -193,32 +301,36 @@ impl Actor {
     }
 
     pub(super) fn forget_old_instances(&mut self, keep_from: u64) {
+        self.settle_failed_tails(keep_from);
         let pending = self.playback.pending_next;
         self.playback
             .instances
             .retain(|&id, _| id >= keep_from || Some(id) == pending);
     }
 
-    /// True when an automatic pass is ready to start (a retry fell due, or the scan it
-    /// waited for has run long enough).
     pub(super) fn on_tick(&mut self) -> bool {
         self.reap_retired_decodes();
         let before = self.publication.seq;
         self.poll_output();
-        if self
-            .workers
-            .automatic_retry_at
-            .is_some_and(|at| Instant::now() >= at)
+        let latency = self.output_latency_info();
+        if let Some(path) = self
+            .playback
+            .playing
+            .as_mut()
+            .and_then(|p| p.signal_path.as_mut())
+            && path.output_latency != latency
         {
-            self.workers.automatic_retry_at = None;
-            self.workers.automatic_dirty = true;
-            if self.workers.automatic_rescan {
-                self.workers.automatic_rescan = false;
-                // Started by time, not by a command: origin `null` (guarantee 5).
-                if let Err(error) = self.start_scan(None) {
-                    self.note(&error);
-                }
-            }
+            path.output_latency = latency;
+            self.emit_state();
+        }
+        if self.workers.awaiting_startup_scan
+            && self
+                .scans
+                .jobs
+                .values()
+                .any(|job| job.started.elapsed() >= AUTOMATIC_SCAN_WAIT)
+        {
+            self.baseline_loudness();
         }
         if !self.confirmations.held.is_empty() {
             self.expire_confirmations();
@@ -237,7 +349,7 @@ impl Actor {
         {
             self.save_now();
         }
-        self.automatic_ready() || self.publication.seq != before
+        self.publication.seq != before
     }
 
     /// Audio of `instance` actually played out so far (play counts use time

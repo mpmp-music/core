@@ -239,11 +239,12 @@ SELECT ?1,x||'.flac',1,1,'old-album',1,1 FROM n
                     ],
                 )?;
                 tx.execute(
-                    "INSERT INTO track_artists SELECT id,?1,?2,?3 FROM tracks",
+                    "INSERT INTO track_artists (track_id,artist_key,ordinal,name,name_sort) SELECT id,?1,?2,?3,?4 FROM tracks",
                     params![
                         crate::person::person_key(&format!("person {n}")),
                         n,
-                        format!("Person {n}")
+                        format!("Person {n}"),
+                        crate::sort_index::sort_key(Some(&format!("Person {n}")), None, true),
                     ],
                 )?;
             }
@@ -389,7 +390,8 @@ fn real_id3v24_nul_txxx_and_v23_slashes_preserve_display_chain() {
                 .map(|a| a.name.as_str())
                 .collect::<Vec<_>>(),
             if v23 {
-                vec!["AX/DZ / Guest; feat. Person"]
+                // Since r59 ARTIST splits on "/"; the short pieces stay one name.
+                vec!["AX/DZ", "Guest; feat. Person"]
             } else {
                 vec!["AX/DZ", "Guest; feat. Person"]
             }
@@ -863,7 +865,7 @@ fn delayed_scan_cannot_clear_failed_edit_or_undo_backfill() {
                 cue: None,
                 based_on: Some((known.size, known.mtime_ms)),
                 based_on_revision: Some(known.revision),
-                artists_only,
+                tags_only: artists_only,
                 file_identity: None,
             };
             let previous = lib.track(id).unwrap().unwrap().artists;
@@ -1148,9 +1150,41 @@ fn complete_journal_and_album_cache_survive_and_remain_undoable() {
         .unwrap()
         .action
         .unwrap();
-    let path = f.lib.inner().pool.path().to_owned();
+    let current = f.lib.inner().pool.path().to_owned();
     drop(f.lib);
+    // Construct a real schema-1 source before applying the development header.
+    let path = current.with_file_name("legacy.sqlite");
     let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&schema::v1()).unwrap();
+    conn.execute("ATTACH DATABASE ?1 AS live", [current.to_str().unwrap()])
+        .unwrap();
+    for table in [
+        "roots",
+        "tracks",
+        "albums",
+        "artists",
+        "track_tags",
+        "person_artists",
+        "track_artists",
+        "actions",
+        "action_targets",
+        "track_user",
+    ] {
+        let columns = conn
+            .prepare(&format!("PRAGMA main.table_info({table})"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join(",");
+        conn.execute(
+            &format!("INSERT INTO main.{table} ({columns}) SELECT {columns} FROM live.{table}"),
+            [],
+        )
+        .unwrap();
+    }
+    conn.execute_batch("DETACH DATABASE live").unwrap();
     conn.execute_batch(SEED_ALBUM_LOUDNESS).unwrap();
     let tables = [
         "actions",
@@ -1163,8 +1197,14 @@ fn complete_journal_and_album_cache_survive_and_remain_undoable() {
     drop(conn);
     drop(Library::open(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
-    for (table, snapshot) in tables.into_iter().zip(before) {
+    for (table, mut snapshot) in tables.into_iter().zip(before) {
         assert!(!snapshot.is_empty(), "empty {table} fixture");
+        if table == "track_loudness" {
+            // Schema 6 adds analysis_incomplete. All pre-existing rows are clean.
+            for row in &mut snapshot {
+                row.push(rusqlite::types::Value::Integer(0));
+            }
+        }
         assert_eq!(table_snapshot(&conn, table), snapshot, "{table}");
     }
     drop(conn);
@@ -1390,4 +1430,451 @@ fn unrecognized_stored_artist_source_does_not_claim_completeness() {
         .remove(0);
     assert_eq!(row.track.artists_source, None);
     assert!(!row.track.artists_complete);
+}
+
+#[test]
+fn real_slash_joined_artist_values_name_several_people_unless_that_breaks_a_name() {
+    use lofty::config::WriteOptions;
+    use lofty::ogg::tag::VorbisComments;
+    use lofty::tag::TagExt;
+    const IDS: [&str; 2] = [
+        "01234567-89ab-4cde-8123-456789abcdef",
+        "02468ace-1357-4bdf-8123-456789abcdef",
+    ];
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let path = dir.path().join("a.flac");
+    for (artists, ids, expected) in [
+        (vec!["Alice/Bob"], 0, vec!["Alice", "Bob"]),
+        (vec!["周杰伦／费玉清"], 0, vec!["周杰伦", "费玉清"]),
+        (
+            vec!["Alice / Bob", "Carol"],
+            0,
+            vec!["Alice", "Bob", "Carol"],
+        ),
+        (vec!["AC/DC"], 0, vec!["AC/DC"]),
+        (vec!["M/A/R/R/S"], 0, vec!["M/A/R/R/S"]),
+        (vec!["S/mileage"], 0, vec!["S/mileage"]),
+        (vec!["22/7"], 0, vec!["22/7"]),
+        (vec!["ＡＣ／ＤＣ"], 0, vec!["ＡＣ／ＤＣ"]),
+        (vec!["DJ/rupture"], 0, vec!["DJ/rupture"]),
+        (vec!["+/-"], 0, vec!["+/-"]),
+        (vec!["IU/SUGA"], 0, vec!["IU", "SUGA"]),
+        // Short Latin pieces side by side are one name, as mutagen joins ID3v2.3 values.
+        (vec!["AC/DC/Guest"], 0, vec!["AC/DC", "Guest"]),
+        (vec!["Guest / M/A/R/R/S"], 0, vec!["Guest", "M/A/R/R/S"]),
+        // Such a name is written compactly, so spellings with spaces meet.
+        (vec!["AC / DC / Guest"], 0, vec!["AC/DC", "Guest"]),
+        (vec!["AC / DC"], 0, vec!["AC/DC"]),
+        (vec!["22/7/某人"], 0, vec!["22/7", "某人"]),
+        (vec!["ＩＵ／ＳＵＧＡ"], 0, vec!["ＩＵ", "ＳＵＧＡ"]),
+        (vec!["AI/三浦大知"], 0, vec!["AI", "三浦大知"]),
+        (vec!["5566/王心凌"], 0, vec!["5566", "王心凌"]),
+        // A known cost: a name made of two words is split without IDs.
+        (vec!["Love/Hate"], 0, vec!["Love", "Hate"]),
+        (vec!["Alice//Bob"], 0, vec!["Alice//Bob"]),
+        (vec!["Alice/?!"], 0, vec!["Alice/?!"]),
+        (vec!["Alice / feat. Bob"], 0, vec!["Alice / feat. Bob"]),
+        (
+            vec!["Alice & Bob, Carol; Dave"],
+            0,
+            vec!["Alice & Bob, Carol; Dave"],
+        ),
+        // MusicBrainz IDs count people and decide either way.
+        (vec!["Alice/Bob"], 1, vec!["Alice/Bob"]),
+        (vec!["Alice/Bob"], 2, vec!["Alice", "Bob"]),
+        (vec!["AC/DC"], 2, vec!["AC", "DC"]),
+    ] {
+        audio_fixture("sine44_a.flac", &path);
+        let mut tag = VorbisComments::default();
+        for artist in &artists {
+            tag.push("ARTIST".into(), (*artist).into());
+        }
+        for id in &IDS[..ids] {
+            tag.push("MUSICBRAINZ_ARTISTID".into(), (*id).into());
+        }
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        let meta = crate::tags::read::read_track(&path, None).unwrap();
+        if let [artist] = artists[..] {
+            assert_eq!(meta.artist.as_deref(), Some(artist));
+        }
+        let list = meta.artists.unwrap();
+        assert_eq!(list.source, ArtistListSource::ArtistValues);
+        assert_eq!(
+            list.artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{artists:?} with {ids} IDs"
+        );
+        let paired = meta
+            .artist_mbids
+            .iter()
+            .map(|m| (m.artist_key.clone(), m.mbid.as_str()))
+            .collect::<Vec<_>>();
+        let wanted = if ids == expected.len() {
+            list.artists
+                .iter()
+                .map(|a| a.key.clone())
+                .zip(IDS)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(paired, wanted, "{artists:?} with {ids} IDs");
+    }
+
+    // Other formats read their ARTIST values the same way; an explicit list stays as it is.
+    use lofty::TextEncoding;
+    use lofty::id3::v2::{ExtendedTextFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame};
+    let path = dir.path().join("a.mp3");
+    for (v23, explicit, expected) in [
+        (true, None, vec!["Alice", "Bob"]),
+        (false, None, vec!["Alice", "Bob"]),
+        (false, Some("Carol/Dave"), vec!["Carol/Dave"]),
+    ] {
+        audio_fixture("sine44_a.mp3", &path);
+        let mut tag = Id3v2Tag::new();
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid("TPE1".into()),
+            TextEncoding::UTF8,
+            "Alice/Bob",
+        )));
+        if let Some(explicit) = explicit {
+            tag.insert(Frame::UserText(ExtendedTextFrame::new(
+                TextEncoding::UTF8,
+                "ARTISTS",
+                explicit,
+            )));
+        }
+        tag.save_to_path(&path, WriteOptions::default().use_id3v23(v23))
+            .unwrap();
+        let meta = crate::tags::read::read_track(&path, None).unwrap();
+        assert_eq!(meta.artist.as_deref(), Some("Alice/Bob"));
+        assert_eq!(
+            meta.artists
+                .unwrap()
+                .artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn backfill_splits_slash_credits_and_the_joined_person_leaves_nothing_broken() {
+    use lofty::config::WriteOptions;
+    use lofty::ogg::tag::VorbisComments;
+    use lofty::tag::TagExt;
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let music = dir.path().join("music");
+    std::fs::create_dir(&music).unwrap();
+    for (name, artist) in [("one.flac", "Alice/Bob"), ("two.flac", "Bob")] {
+        let path = music.join(name);
+        audio_fixture("sine44_a.flac", &path);
+        let mut tag = VorbisComments::default();
+        tag.push("ARTIST".into(), artist.into());
+        tag.push("ALBUM".into(), format!("{artist} Album"));
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+    }
+    let lib = Library::open(&dir.path().join("db.sqlite")).unwrap();
+    lib.add_root(&music, crate::tests::UI).unwrap();
+    if let crate::ScanStart::Started(scan) = lib.scan(|_| {}).unwrap() {
+        scan.wait().unwrap();
+    }
+    let ids = lib.track_ids(&TrackQuery::default(), 10).unwrap();
+    let before = lib
+        .tracks(&ids)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.artist.as_deref() == Some("Alice/Bob"))
+        .unwrap();
+    let id = before.id;
+    // What the previous parser stored: the joined credit as one person, with a pinned picture.
+    let joined = crate::person::person_key("alice/bob");
+    lib.inner()
+        .writer
+        .run(move |conn| {
+            let tx = conn.transaction()?;
+            let old = ArtistList::new(["Alice/Bob"], ArtistListSource::ArtistValues);
+            crate::person::replace(&tx, id.0, &old, 2)?;
+            tx.execute(
+                "INSERT INTO metadata_choice(kind,subject,mode,provider,remote_id,artist_mbid,revision)
+                 VALUES('artist_image',?1,'pin','theaudiodb','1','01234567-89ab-4cde-8123-456789abcdef',1)",
+                [&joined],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    let names = |lib: &Library| {
+        let (people, _) = lib.person_artists(Page::new(0, 500)).unwrap();
+        people
+            .items
+            .into_iter()
+            .map(|p| (p.name, p.track_count))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&lib), [("Alice/Bob".into(), 1), ("Bob".into(), 1)]);
+    assert!(lib.artists_indexing().unwrap());
+
+    if let crate::ScanStart::Started(scan) = lib.scan(|_| {}).unwrap() {
+        scan.wait().unwrap();
+    }
+    assert!(!lib.artists_indexing().unwrap());
+    assert_eq!(names(&lib), [("Alice".into(), 1), ("Bob".into(), 2)]);
+    let after = lib.track(id).unwrap().unwrap();
+    assert_eq!(after.artist, before.artist);
+    assert_eq!(after.album_key, before.album_key);
+    let found = lib
+        .search_page_view("bob", None, Page::new(0, 500), ArtistView::Person)
+        .unwrap();
+    assert_eq!(found.artists.len(), 1);
+    assert_eq!(found.artists[0].track_count, 2);
+    let query = TrackQuery {
+        filter: Filter::ArtistPerson { name: "Bob".into() },
+        ..Default::default()
+    };
+    assert_eq!(
+        lib.tracks_query(&query, Page::new(0, 500), &[]).unwrap().1,
+        2
+    );
+
+    // The joined person's page is gone; its old pin is inert and nothing else trips on it.
+    let now = crate::db::writer::now_ms();
+    assert!(
+        lib.artist_image_page(ArtistView::Person, "Alice/Bob", &[], now, true)
+            .is_err()
+    );
+    lib.artist_photo_state(ArtistView::Person, "Alice/Bob", now)
+        .unwrap();
+    let alice = lib
+        .artist_image_page(ArtistView::Person, "Alice", &[], now, true)
+        .unwrap();
+    assert_eq!(alice.choice, crate::metadata::artist::ArtistChoice::Auto);
+    assert_eq!(
+        lib.artist_evidence(ArtistView::Person, "Alice")
+            .unwrap()
+            .member_tracks,
+        [id]
+    );
+    // The search for all artists goes by album grouping, which keeps the joined credit.
+    let backlog = lib
+        .artist_photo_backlog(ArtistView::AlbumGroup, now, 10, 0, 10, &Default::default())
+        .unwrap();
+    assert_eq!(backlog.total, 2);
+    lib.prune_artist_images(now).unwrap();
+}
+
+#[test]
+fn slash_joined_people_pair_with_their_ids_in_id3v23_mp4_and_cue() {
+    use lofty::TextEncoding;
+    use lofty::config::WriteOptions;
+    use lofty::id3::v2::{ExtendedTextFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame};
+    use lofty::mp4::{Atom, AtomData, AtomIdent, Ilst};
+    use lofty::tag::{Accessor, TagExt};
+    const IDS: [&str; 2] = [
+        "01234567-89ab-4cde-8123-456789abcdef",
+        "02468ace-1357-4bdf-8123-456789abcdef",
+    ];
+    let pairs = |meta: &crate::tags::read::TrackMeta| {
+        meta.artist_mbids
+            .iter()
+            .map(|m| (m.artist_key.clone(), m.mbid.clone()))
+            .collect::<Vec<_>>()
+    };
+    let keyed = |names: &[&str], ids: &[&str]| {
+        names
+            .iter()
+            .zip(ids)
+            .map(|(name, id)| {
+                (
+                    crate::person::person_key(&crate::normalize(name)),
+                    (*id).to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+
+    // ID3v2.3 joins the IDs with "/" too; their count decides.
+    let path = dir.path().join("a.mp3");
+    for (ids, names) in [(&IDS[..], vec!["AC", "DC"]), (&IDS[..1], vec!["AC/DC"])] {
+        audio_fixture("sine44_a.mp3", &path);
+        let mut tag = Id3v2Tag::new();
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid("TPE1".into()),
+            TextEncoding::UTF8,
+            "AC/DC",
+        )));
+        tag.insert(Frame::UserText(ExtendedTextFrame::new(
+            TextEncoding::UTF8,
+            "MusicBrainz Artist Id",
+            ids.join("/"),
+        )));
+        tag.save_to_path(&path, WriteOptions::default().use_id3v23(true))
+            .unwrap();
+        let meta = crate::tags::read::read_track(&path, None).unwrap();
+        let list = meta.artists.as_ref().unwrap();
+        assert_eq!(
+            list.artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert_eq!(pairs(&meta), keyed(&names, ids));
+    }
+
+    let path = dir.path().join("a.m4a");
+    audio_fixture("sine44_a.m4a", &path);
+    let mut tag = Ilst::new();
+    tag.set_artist("Alice/Bob".into());
+    let mut ids = Atom::new(
+        AtomIdent::Freeform {
+            mean: "com.apple.iTunes".into(),
+            name: "MusicBrainz Artist Id".into(),
+        },
+        AtomData::UTF8(IDS[0].into()),
+    );
+    ids.push_data(AtomData::UTF8(IDS[1].into()));
+    tag.insert(ids);
+    tag.save_to_path(&path, WriteOptions::default()).unwrap();
+    let meta = crate::tags::read::read_track(&path, None).unwrap();
+    assert_eq!(pairs(&meta), keyed(&["Alice", "Bob"], &IDS));
+
+    // A CUE performer follows the same rule; the sheet carries no IDs.
+    let base = crate::tests::meta("Whole", "Display", "Album");
+    for (performer, names) in [
+        ("周杰伦/费玉清", vec!["周杰伦", "费玉清"]),
+        ("AC/DC", vec!["AC/DC"]),
+    ] {
+        let sheet = crate::cue::Sheet::parse(&format!(
+            "PERFORMER \"{performer}\"\nFILE \"audio.flac\" WAVE\n TRACK 01 AUDIO\n INDEX 01 00:00:00\n"
+        ));
+        let cut = &sheet.cut(true)[0];
+        let list = crate::cue::cue_meta(&base, cut, None).artists.unwrap();
+        assert_eq!(list.source, ArtistListSource::CuePerformer);
+        assert_eq!(
+            list.artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+    }
+}
+
+#[test]
+fn an_album_links_its_credit_to_the_people_of_that_name() {
+    let f = fixture();
+    let mut hits = meta("Hit", "Erin", "Hits");
+    hits.album_artist = Some("Various Artists".into());
+    let mut solo = meta("Solo", "Dave", "Solo");
+    solo.album_artist = Some("Carol".into());
+    upsert(
+        &f.lib,
+        vec![
+            record(f.root, "duet.flac", meta("Duet", "Alice/Bob", "Duets")),
+            record(f.root, "rock.flac", meta("Rock", "AC/DC", "Rock")),
+            record(f.root, "hit.flac", hits),
+            record(f.root, "solo.flac", solo),
+        ],
+    );
+    let albums = f
+        .lib
+        .albums(crate::AlbumSort::Title, Page::new(0, 10))
+        .unwrap()
+        .items;
+    let people = |title: &str| {
+        let album = albums.iter().find(|a| a.title == title).unwrap();
+        let detail = f.lib.album(&album.key).unwrap().unwrap().summary;
+        assert_eq!(detail.artists, album.artists);
+        album
+            .artists
+            .iter()
+            .map(|a| (a.name.as_str(), a.key.clone()))
+            .collect::<Vec<_>>()
+    };
+    let key = |name: &str| crate::person::person_key(&crate::normalize(name));
+    assert_eq!(
+        people("Duets"),
+        [("Alice", key("Alice")), ("Bob", key("Bob"))]
+    );
+    assert_eq!(people("Rock"), [("AC/DC", key("AC/DC"))]);
+    assert!(people("Hits").is_empty());
+    assert!(people("Solo").is_empty());
+}
+
+#[test]
+fn an_album_links_only_to_people_with_tracks_and_never_to_placeholders() {
+    let f = fixture();
+    let mut pair = meta("Pair", "Gina", "Pair");
+    pair.album_artist = Some("Gina/Hank".into());
+    let gone = meta("Gone", "Hank", "Other");
+    let various = meta("Various", "群星", "Various");
+    upsert(
+        &f.lib,
+        vec![
+            record(f.root, "pair.flac", pair),
+            record(f.root, "gone.flac", gone),
+            record(f.root, "various.flac", various),
+        ],
+    );
+    let ids = f.lib.track_ids(&TrackQuery::default(), 10).unwrap();
+    let gone = f
+        .lib
+        .tracks(&ids)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.artist.as_deref() == Some("Hank"))
+        .unwrap()
+        .id;
+    crate::tests::write(
+        &f.lib,
+        f.root,
+        crate::db::writer::ScanBatch {
+            unavailable: vec![gone],
+            ..Default::default()
+        },
+    );
+    let albums = f
+        .lib
+        .albums(crate::AlbumSort::Title, Page::new(0, 10))
+        .unwrap()
+        .items;
+    let people = |title: &str| {
+        albums
+            .iter()
+            .find(|a| a.title == title)
+            .unwrap()
+            .artists
+            .iter()
+            .map(|a| a.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(people("Pair"), ["Gina"]);
+    assert!(people("Various").is_empty());
+}
+
+#[test]
+fn an_album_credited_to_a_featuring_name_links_to_that_person() {
+    let f = fixture();
+    upsert(
+        &f.lib,
+        vec![record(
+            f.root,
+            "feat.flac",
+            meta("Song", "Alice feat. Bob", "Feat"),
+        )],
+    );
+    let albums = f
+        .lib
+        .albums(crate::AlbumSort::Title, Page::new(0, 10))
+        .unwrap()
+        .items;
+    assert_eq!(albums[0].artists.len(), 1);
+    assert_eq!(albums[0].artists[0].name, "Alice feat. Bob");
 }

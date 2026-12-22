@@ -69,6 +69,7 @@ impl crate::catalog::Actions for Database {
             tracks: vec![],
             playlists: vec![],
             roots: vec![],
+            albums: false,
             rescan: false,
         })
     }

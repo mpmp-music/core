@@ -1,10 +1,25 @@
 use super::*;
+use mpmp_storage::ScanEntry;
 
 impl Scanner<'_> {
     /// Lists the audio files under `root`. `None` when the root folder itself is missing
     /// (e.g. an unplugged drive).
     pub(super) fn walk(&mut self, root: &Root) -> Result<Option<Walked>> {
+        let started = Instant::now();
+        let open = self.timing.open;
+        let db = self.timing.db;
+        let result = self.walk_root(root);
+        // A scoped walk may open a CUE dependency, or a provider walk may mark rows unavailable.
+        let nested = (self.timing.open - open) + (self.timing.db - db);
+        self.timing.enumeration += started.elapsed().saturating_sub(nested);
+        result
+    }
+
+    fn walk_root(&mut self, root: &Root) -> Result<Option<Walked>> {
         self.check_root(root.id)?;
+        if let Some(walked) = self.walk_provider(root)? {
+            return Ok(walked);
+        }
         if !root.path.is_dir() {
             tracing::warn!(root = %root.path.display(), "library root is unreachable; skipped");
             self.error(
@@ -138,6 +153,7 @@ impl Scanner<'_> {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_millis() as i64);
             let found = Found {
+                display_path: None,
                 file_identity: self
                     .inner
                     .storage
@@ -219,7 +235,124 @@ impl Scanner<'_> {
             sheets,
             completeness,
             enumerated,
+            provider_names: None,
         }))
+    }
+
+    fn walk_provider(&mut self, root: &Root) -> Result<Option<Option<Walked>>> {
+        let storage = self.inner.storage.files.clone();
+        let mut walked = Walked {
+            files: Vec::new(),
+            sheets: Vec::new(),
+            completeness: WalkCompleteness {
+                root_readable: true,
+                unreadable: Vec::new(),
+            },
+            enumerated: HashSet::new(),
+            provider_names: Some(HashSet::new()),
+        };
+        let mut art_dirs = HashSet::new();
+        let mut cover_versions = crate::cover::thumbnail::ProviderCoverVersions::new();
+        let mut stopped = None;
+        let result = storage.walk_files(&root.path, &mut |entry| {
+            if let Err(error) = self.check_root(root.id) {
+                stopped = Some(error);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let file = match entry {
+                ScanEntry::Checkpoint => return Ok(()),
+                ScanEntry::Unreadable {
+                    display_path,
+                    error,
+                } => {
+                    self.error(
+                        &root.path.join(display_path),
+                        ScanErrorCode::DirectoryReadFailed,
+                        error,
+                    );
+                    // Provider keys are independent of their current ancestry. An
+                    // incomplete walk cannot establish which unseen keys were removed.
+                    walked.completeness.root_readable = false;
+                    return Ok(());
+                }
+                ScanEntry::File(file) => file,
+            };
+            let display = Path::new(&file.display_path);
+            walked
+                .provider_names
+                .as_mut()
+                .unwrap()
+                .insert(file.display_path.clone());
+            let sheet = is_sheet(display);
+            if !sheet && !is_audio(display) {
+                if display
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(cover_rank)
+                    .is_some()
+                {
+                    if let (Some(size), Some(modified)) = (file.size, file.modified_ms) {
+                        cover_versions.insert(file.key, (size, modified));
+                    }
+                    art_dirs.insert(parent_dir(&file.display_path).to_owned());
+                }
+                return Ok(());
+            }
+            let found = Found {
+                rel_path: file.key,
+                folder_art: false,
+                size: file.size.unwrap_or_default(),
+                mtime_ms: file
+                    .size
+                    .and(file.modified_ms)
+                    .unwrap_or(UNKNOWN_MODIFIED_MS),
+                display_path: Some(file.display_path),
+                file_identity: None,
+            };
+            if sheet {
+                walked.sheets.push(found);
+            } else {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.audio_paths.entry((root.id, found.rel_path.clone()))
+                {
+                    entry.insert(false);
+                    self.progress.total_estimate += 1;
+                }
+                walked.files.push(found);
+                self.tick();
+            }
+            Ok(())
+        });
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        if let Some(error) = stopped {
+            return Err(error);
+        }
+        self.check_root(root.id)?;
+        if let Err(error) = result {
+            self.root_skipped = true;
+            self.error(&root.path, ScanErrorCode::RootUnreachable, &error);
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                self.mark_provider_unavailable(root.id)?;
+            }
+            return Ok(Some(None));
+        }
+        if walked.completeness.complete() {
+            self.diagnostics.coverage.insert(root.path.clone());
+        }
+        self.inner
+            .thumbnails
+            .store_provider_versions(&root.path, cover_versions);
+        for file in &mut walked.files {
+            file.folder_art = art_dirs.contains(parent_dir(file.display()));
+        }
+        walked.sheets.sort_by(|a, b| {
+            a.display()
+                .cmp(b.display())
+                .then(a.rel_path.cmp(&b.rel_path))
+        });
+        Ok(Some(Some(walked)))
     }
 }
 
@@ -230,6 +363,7 @@ pub(super) struct Walked {
     pub(super) sheets: Vec<Found>,
     pub(super) completeness: WalkCompleteness,
     pub(super) enumerated: HashSet<PathBuf>,
+    pub(super) provider_names: Option<HashSet<String>>,
 }
 
 /// Failure to observe a path is not evidence that it disappeared.
@@ -268,8 +402,35 @@ impl WalkCompleteness {
 pub(super) struct Found {
     pub(super) file_identity: Option<[u64; 2]>,
     pub(super) rel_path: String,
+    pub(super) display_path: Option<String>,
     pub(super) size: u64,
     pub(super) mtime_ms: i64,
     /// A cover image file is in the same folder.
     pub(super) folder_art: bool,
+}
+
+const UNKNOWN_MODIFIED_MS: i64 = i64::MIN;
+
+impl crate::FileVersion {
+    /// Whether the directory listing supplied both size and modification time.
+    /// A separate provider document lookup may supply more metadata.
+    pub fn has_known_stamp(self) -> bool {
+        self.mtime_ms != UNKNOWN_MODIFIED_MS
+    }
+}
+
+impl Found {
+    pub(super) fn display(&self) -> &str {
+        self.display_path.as_deref().unwrap_or(&self.rel_path)
+    }
+
+    pub(super) fn same_stamp(&self, size: u64, mtime_ms: i64) -> bool {
+        self.mtime_ms != UNKNOWN_MODIFIED_MS && (self.size, self.mtime_ms) == (size, mtime_ms)
+    }
+
+    pub(super) fn same_display(&self, known: &KnownRows, id: TrackId) -> bool {
+        self.display_path
+            .as_deref()
+            .is_none_or(|path| known.normalized_paths.get(&id) == Some(&crate::normalize(path)))
+    }
 }

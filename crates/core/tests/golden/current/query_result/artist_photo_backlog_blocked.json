@@ -1,0 +1,21 @@
+{
+  "type": "artist_photo_backlog",
+  "total": 17,
+  "with_picture": 5,
+  "remaining": 4,
+  "needs_choice": 3,
+  "nothing_found": 2,
+  "failed": 1,
+  "excluded": 2,
+  "next": [],
+  "blocked": {
+    "kind": "failed",
+    "code": "provider_rate_limited",
+    "message": "Rate limited",
+    "details": {
+      "provider": "lrclib",
+      "retry_at_ms": 1792540809000,
+      "retryable": true
+    }
+  }
+}

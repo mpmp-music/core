@@ -1,6 +1,9 @@
 use super::*;
 
 impl MediaResources for Library {
+    fn metadata_store(&self) -> Option<&Library> {
+        Some(self)
+    }
     fn cover_art(&self, track: TrackId) -> Result<Option<CoverArt>, ContractError> {
         Library::cover_art(self, mpmp_library::TrackId(track.0))
             .map(|art| {

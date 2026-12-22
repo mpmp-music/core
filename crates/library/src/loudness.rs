@@ -5,8 +5,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+mod scheduler;
+pub use scheduler::*;
+
 /// Includes actual audio/CUE versions, ranges and identity; not merely max(mtime).
-const VERSION: &str = concat!(
+pub(crate) const VERSION: &str = concat!(
     "json_array(t.size,t.mtime_ms,t.cue_sheet,t.cue_number,t.cue_start,",
     "t.cue_end,t.cue_size,t.cue_mtime_ms,t.rel_path,t.root_id,t.sample_rate,t.channels)"
 );
@@ -19,17 +22,36 @@ const AUDIO: &str = concat!(
 
 /// The length of the statistics an automatic measurement stores.
 const STATISTICS_BYTES: i64 = 8005;
+const ANALYSER_VERSION: i64 = 2;
+
+// Keep the old result visible while permitting one automatic pass with
+// the more tolerant decoder. An explicit queued retry owns its version.
+fn automatic_retry() -> String {
+    format!(
+        "f.code='decode_error' AND f.analyser_version<{ANALYSER_VERSION}
+        AND NOT EXISTS(SELECT 1 FROM loudness_queue retry
+                       WHERE retry.track_id=f.track_id AND retry.retry_version=f.version)"
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct LoudnessSource {
+    pub root: crate::RootId,
+    pub cue_missing_rate: bool,
+    /// Blocks automatic analysis of this version.
+    pub failed: bool,
+    /// A manual queue entry explicitly retries this failure.
+    pub retrying: bool,
     pub version: String,
     pub audio: FileVersion,
+    pub audio_path: PathBuf,
     pub sidecar: Option<(PathBuf, FileVersion)>,
     pub album: AlbumKey,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoudnessMeasurement {
+    pub analysis_incomplete: bool,
     pub integrated_lufs: Option<f64>,
     pub sample_peak: f64,
     pub album_lufs: Option<f64>,
@@ -39,6 +61,7 @@ pub struct LoudnessMeasurement {
 
 #[derive(Debug, Clone)]
 pub struct LoudnessUpdate {
+    pub analysis_incomplete: bool,
     pub statistics: Option<Vec<u8>>,
     pub track: TrackId,
     pub version: String,
@@ -112,11 +135,101 @@ fn valid(lufs: Option<f64>, peak: f64) -> bool {
 pub type AlbumLoudnessStatistics = Vec<(TrackId, String, f64)>;
 
 impl Library {
+    /// Only subtract failures that contributed to the materialized missing count.
+    /// CROSS JOIN makes SQLite start with the failures even on a new, unscanned library.
+    pub fn library_loudness_needed(&self) -> Result<bool> {
+        self.inner().pool.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT missing > (
+                    SELECT count(*) FROM track_loudness_failure f CROSS JOIN track_gain_data g
+                    ON g.track_id=f.track_id WHERE g.available=1 AND g.state='none'
+                ) FROM loudness_list_counts WHERE id=1",
+                )?
+                .query_row([], |row| row.get(0))?)
+        })
+    }
+
+    pub fn album_loudness_needed(&self, album: &AlbumKey) -> Result<Option<bool>> {
+        self.inner().pool.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM tracks t JOIN track_gain_data g ON g.track_id=t.id
+                     WHERE t.album_key=a.album_key AND t.available=1 AND g.state='none'
+             AND NOT EXISTS (SELECT 1 FROM track_loudness_failure f WHERE f.track_id=g.track_id))
+                     FROM albums a WHERE a.album_key=?1",
+                )?
+                .query_row([album.as_str()], |row| row.get(0))
+                .optional()?)
+        })
+    }
+
+    pub fn playlist_loudness_needed(&self, playlist: crate::PlaylistId) -> Result<bool> {
+        self.inner().pool.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let needed = crate::playlist::loudness_needed(&tx, playlist)?;
+            tx.commit()?;
+            Ok(needed)
+        })
+    }
+
+    pub fn query_loudness_needed(&self, query: &crate::TrackQuery) -> Result<bool> {
+        self.inner()
+            .pool
+            .read(|conn| crate::track_query::loudness_needed(conn, query, None))
+    }
+
+    pub fn search_loudness_needed(&self, text: &str) -> Result<bool> {
+        self.search_loudness_needed_with_fields(text, crate::SearchFields::All)
+    }
+
+    pub fn search_loudness_needed_with_fields(
+        &self,
+        text: &str,
+        fields: crate::SearchFields,
+    ) -> Result<bool> {
+        let Some(query) = crate::text::SearchQuery::parse(text) else {
+            return Ok(false);
+        };
+        self.inner()
+            .pool
+            .read(|conn| crate::track_query::search_loudness_needed(conn, &query, fields))
+    }
+
+    /// Missing IDs have the same default state as queue placeholders.
+    pub fn tracks_loudness_needed(&self, tracks: &[TrackId]) -> Result<bool> {
+        let ids = serde_json::to_string(tracks).expect("track IDs serialize");
+        self.inner().pool.read(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM json_each(?1) i LEFT JOIN track_gain_data g
+                 ON g.track_id=i.value WHERE g.track_id IS NULL OR (g.state='none'
+                 AND NOT EXISTS (SELECT 1 FROM track_loudness_failure f WHERE f.track_id=g.track_id)))",
+                )?
+                .query_row([ids], |row| row.get(0))?)
+        })
+    }
+
+    /// Reads the current version through the same file backend used by the scanner.
+    pub fn loudness_file_stamp(
+        &self,
+        path: &std::path::Path,
+    ) -> mpmp_storage::StorageResult<mpmp_storage::FileStamp> {
+        self.inner().storage.files.file_stamp(path)
+    }
+
     pub fn loudness_source(&self, id: TrackId) -> Result<Option<LoudnessSource>> {
-        const SELECT_TRACKS: &str = r#"
-SELECT t.size,t.mtime_ms,t.cue_sheet,t.cue_size,t.cue_mtime_ms,t.rel_path,r.path,t.album_key
+        let retry = automatic_retry();
+        let select_tracks = format!(
+            r#"
+SELECT t.size,t.mtime_ms,t.cue_sheet,t.cue_size,t.cue_mtime_ms,t.rel_path,r.path,t.album_key,
+       EXISTS(SELECT 1 FROM track_loudness_failure f WHERE f.track_id=t.id AND NOT ({retry})),
+       t.cue_sheet IS NOT NULL AND coalesce(t.sample_rate,0)=0,t.root_id,
+       EXISTS(SELECT 1 FROM loudness_queue q JOIN track_loudness_failure f ON f.track_id=q.track_id
+              WHERE q.track_id=t.id AND q.retry_version=f.version)
 FROM tracks t JOIN roots r ON r.id=t.root_id WHERE t.id=?1 AND r.removed=0
-"#;
+"#
+        );
 
         self.inner().pool.read(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -124,13 +237,13 @@ FROM tracks t JOIN roots r ON r.id=t.root_id WHERE t.id=?1 AND r.removed=0
                 return Ok(None);
             };
             let source = tx
-                .query_row(SELECT_TRACKS, [id.0], |r| {
+                .query_row(&select_tracks, [id.0], |r| {
                     let sheet: Option<String> = r.get(2)?;
                     let rel: String = r.get(5)?;
                     let root = PathBuf::from(r.get::<_, String>(6)?);
                     let sidecar = match sheet.filter(|s| *s != rel) {
                         Some(sheet) => {
-                            let mut path = root;
+                            let mut path = root.clone();
                             path.extend(sheet.split('/'));
                             Some((
                                 path,
@@ -143,11 +256,16 @@ FROM tracks t JOIN roots r ON r.id=t.root_id WHERE t.id=?1 AND r.removed=0
                         None => None,
                     };
                     Ok(LoudnessSource {
+                        root: crate::RootId(r.get(10)?),
+                        failed: r.get(8)?,
+                        retrying: r.get(11)?,
+                        cue_missing_rate: r.get(9)?,
                         version,
                         audio: FileVersion {
                             size: r.get::<_, i64>(0)?.max(0) as u64,
                             mtime_ms: r.get(1)?,
                         },
+                        audio_path: root.join(rel),
                         sidecar,
                         album: AlbumKey(r.get(7)?),
                     })
@@ -164,7 +282,7 @@ FROM tracks t JOIN roots r ON r.id=t.root_id WHERE t.id=?1 AND r.removed=0
 
     pub fn loudness(&self, id: TrackId) -> Result<Option<LoudnessMeasurement>> {
         const SELECT_TRACK_LOUDNESS: &str = r#"
-SELECT l.integrated_lufs,l.sample_peak,a.integrated_lufs,a.sample_peak,l.measured_at
+SELECT l.integrated_lufs,l.sample_peak,a.integrated_lufs,a.sample_peak,l.measured_at,l.analysis_incomplete
 FROM track_loudness l JOIN tracks t ON t.id=l.track_id LEFT JOIN album_loudness
 a ON a.album_key=t.album_key WHERE l.track_id=?1
 "#;
@@ -178,6 +296,7 @@ a ON a.album_key=t.album_key WHERE l.track_id=?1
                         album_lufs: r.get(2)?,
                         album_peak: r.get(3)?,
                         measured_at_ms: r.get(4)?,
+                        analysis_incomplete: r.get(5)?,
                     })
                 })
                 .optional()?)
@@ -190,16 +309,21 @@ a ON a.album_key=t.album_key WHERE l.track_id=?1
         after: i64,
         limit: usize,
     ) -> Result<Vec<AutomaticLoudnessTrack>> {
-        const AUTOMATIC_TRACKS: &str = r#"
+        let retry = automatic_retry();
+        let automatic_tracks = format!(
+            r#"
 SELECT t.id,
             EXISTS(SELECT 1 FROM track_loudness l WHERE l.track_id=t.id AND length(l.statistics)=?3),
             t.album_key, NOT EXISTS(SELECT 1 FROM album_loudness a WHERE a.album_key=t.album_key)
-            FROM tracks t JOIN roots r ON r.id=t.root_id WHERE t.id>?1 AND t.available=1 AND t.hidden=0 AND r.removed=0 AND t.mtime_ms != -1 ORDER BY t.id LIMIT ?2
-"#;
+            FROM tracks t JOIN roots r ON r.id=t.root_id WHERE t.id>?1 AND t.available=1 AND t.hidden=0 AND r.removed=0 AND t.mtime_ms != -1
+            AND NOT EXISTS(SELECT 1 FROM track_loudness_failure f WHERE f.track_id=t.id AND NOT ({retry}))
+            ORDER BY t.id LIMIT ?2
+"#
+        );
 
         self.inner().pool.read(|conn| {
             Ok(conn
-                .prepare(AUTOMATIC_TRACKS)?
+                .prepare(&automatic_tracks)?
                 .query_map(
                     params![after, limit.min(128) as i64, STATISTICS_BYTES],
                     |r| {
@@ -315,8 +439,8 @@ AND statistics IS NOT NULL)
         albums: Vec<AlbumLoudnessUpdate>,
     ) -> Result<LoudnessCommit> {
         const INSERT_TRACK_LOUDNESS: &str = r#"
-INSERT OR REPLACE INTO track_loudness(track_id,version,integrated_lufs,sample_peak,measured_at,statistics)
-VALUES (?1,?2,?3,?4,?5,?6)
+INSERT OR REPLACE INTO track_loudness(track_id,version,integrated_lufs,sample_peak,measured_at,statistics,analysis_incomplete)
+VALUES (?1,?2,?3,?4,?5,?6,?7)
 "#;
 
         const DELETE_ALBUM_LOUDNESS: &str = r#"
@@ -347,7 +471,7 @@ WHERE id=?1)
                 "invalid loudness measurements",
             ));
         }
-        self.inner().writer.run_data(move |conn| {
+        let committed = self.inner().writer.run_data(move |conn| {
             let tx = conn.transaction()?;
             let now = crate::db::writer::now_ms();
             let mut accepted = BTreeSet::new();
@@ -363,7 +487,8 @@ WHERE id=?1)
                         update.integrated_lufs,
                         update.sample_peak,
                         now,
-                        update.statistics
+                        update.statistics,
+                        update.analysis_incomplete
                     ],
                 )?;
                 tx.execute(DELETE_ALBUM_LOUDNESS, [update.track.0])?;
@@ -396,7 +521,34 @@ WHERE id=?1)
                 tracks: accepted.into_iter().collect(),
                 album_count,
             })
-        })
+        })?;
+        if !committed.tracks.is_empty() {
+            self.note_loudness_write(&committed.tracks);
+        }
+        Ok(committed)
+    }
+
+    // Cloned Library handles share this change token. A single write to the
+    // worker's own track can be reconciled by primary key on completion.
+    fn note_loudness_write(&self, tracks: &[TrackId]) {
+        let mut writes = self
+            .inner()
+            .loudness_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        writes.0 = writes.0.wrapping_add(1);
+        writes.1 = match tracks {
+            [track] => Some(*track),
+            _ => None,
+        };
+    }
+
+    pub fn loudness_writes(&self) -> (u64, Option<TrackId>) {
+        *self
+            .inner()
+            .loudness_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Clear derived data, retaining file tags. Album invalidation also affects its other
@@ -440,7 +592,7 @@ WHERE id=?1)
 }
 
 /// A measurement a tag job carries over to the file it rewrote.
-type Kept = (i64, String, Option<f64>, f64, i64, Option<Vec<u8>>);
+type Kept = (i64, String, Option<f64>, f64, i64, Option<Vec<u8>>, bool);
 
 /// Commits the row of a file whose tags a tag job rewrote (or an undo wrote back). The job
 /// writes a file only when it is the version the library knew, and changes its tags alone:
@@ -455,14 +607,14 @@ pub(crate) fn upsert_retagged(
     now: i64,
 ) -> Result<()> {
     const INSERT_TRACK_LOUDNESS: &str = r#"
-INSERT OR REPLACE INTO track_loudness(track_id,version,integrated_lufs,sample_peak,measured_at,statistics)
-VALUES (?1,?2,?3,?4,?5,?6)
+INSERT OR REPLACE INTO track_loudness(track_id,version,integrated_lufs,sample_peak,measured_at,statistics,analysis_incomplete)
+VALUES (?1,?2,?3,?4,?5,?6,?7)
 "#;
 
     let kept: Option<Kept> = if record.cue.is_none() {
         tx.query_row(
             &format!(
-                "SELECT t.id, {AUDIO}, l.integrated_lufs, l.sample_peak, l.measured_at, l.statistics
+                "SELECT t.id, {AUDIO}, l.integrated_lufs, l.sample_peak, l.measured_at, l.statistics, l.analysis_incomplete
                  FROM tracks t JOIN track_loudness l ON l.track_id=t.id
                  WHERE t.root_id=?1 AND t.rel_path=?2 AND t.cue_sheet IS NULL
                  AND t.mtime_ms != -1 AND l.version={VERSION}"
@@ -476,6 +628,7 @@ VALUES (?1,?2,?3,?4,?5,?6)
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
@@ -484,7 +637,7 @@ VALUES (?1,?2,?3,?4,?5,?6)
         None
     };
     crate::db::writer::upsert_track(storage, tx, record, now)?;
-    let Some((id, audio, lufs, peak, measured_at, statistics)) = kept else {
+    let Some((id, audio, lufs, peak, measured_at, statistics, incomplete)) = kept else {
         return Ok(());
     };
     let version: Option<String> = tx
@@ -499,7 +652,7 @@ VALUES (?1,?2,?3,?4,?5,?6)
     if let Some(version) = version {
         tx.execute(
             INSERT_TRACK_LOUDNESS,
-            params![id, version, lufs, peak, measured_at, statistics],
+            params![id, version, lufs, peak, measured_at, statistics, incomplete],
         )?;
     }
     Ok(())

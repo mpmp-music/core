@@ -1,0 +1,9 @@
+{
+  "request_id": 83,
+  "idempotency_key": null,
+  "command": {
+    "type": "set_device_conditions",
+    "power": "charging",
+    "thermal": "severe"
+  }
+}

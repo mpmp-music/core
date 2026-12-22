@@ -30,7 +30,7 @@ pub(crate) struct Counted {
 pub(crate) fn classify(ended: EndedReason, played_ms: u64, duration_ms: Option<u64>) -> Counted {
     let duration = duration_ms.filter(|&d| d > 0);
     let threshold = duration.map_or(PLAY_CAP_MS, |d| (d / 2).min(PLAY_CAP_MS));
-    let play = played_ms >= threshold;
+    let play = played_ms >= threshold && (ended != EndedReason::Failed || played_ms > 0);
     let under_half = duration.is_none_or(|d| played_ms.saturating_mul(2) < d);
     let skip = ended == EndedReason::Skipped && under_half && !play;
     Counted { play, skip }
@@ -157,6 +157,7 @@ mod tests {
         // Long track skipped after 4 minutes: a play (exclusive with skip).
         assert_eq!(c(Skipped, 300, Some(1200)), (true, false));
         assert_eq!(c(Skipped, 10, None), (false, true));
+        assert!(!classify(Failed, 0, Some(1)).play);
         // Failed and stopped plays are never skips.
         assert_eq!(c(Failed, 1, Some(200)), (false, false));
         assert_eq!(c(Stopped, 1, Some(200)), (false, false));

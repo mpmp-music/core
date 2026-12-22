@@ -1,0 +1,13 @@
+{
+  "request_id": 86,
+  "idempotency_key": null,
+  "command": {
+    "type": "enqueue_loudness",
+    "scope": {
+      "type": "tracks",
+      "tracks": [
+        42
+      ]
+    }
+  }
+}

@@ -32,6 +32,36 @@ pub struct SignalPathInfo {
     /// Rendered-sample integrity at the endpoint driver boundary only. Driver/firmware/DAC internals are outside this evidence; use bit_perfect as the sole conclusion.
     #[serde(default)]
     pub sample_integrity: Option<SampleIntegrity>,
+    /// The source stage, when decoder information is available.
+    #[serde(default)]
+    pub source: Option<SignalSourceInfo>,
+    /// Backend latency for the active stream, or null when unavailable.
+    #[serde(default)]
+    pub output_latency: Option<OutputLatencyInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SignalSourceInfo {
+    pub decoder: DecoderInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecoderInfo {
+    /// Lower-case codec id.
+    pub codec: String,
+    /// Lower-case decoder implementation id. Open set.
+    pub implementation: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OutputLatencyInfo {
+    /// Stream latency in milliseconds, excluding engine buffering and DSP.
+    pub ms: f64,
+    /// True for a buffer-size estimate. False for a backend timestamp.
+    pub estimated: bool,
+    /// Callback buffer length in frames, when available. With AAudio's default buffering this is one burst.
+    #[serde(default)]
+    pub buffer_frames: Option<u32>,
 }
 
 /// The output's sample format.
@@ -185,6 +215,9 @@ pub enum BitPerfectInfo {
 /// silence, below the gate, or too short for a valid 400 ms measurement block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LoudnessInfo {
+    /// Some PCM was skipped, repaired or remixed during measurement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub analysis_incomplete: bool,
     pub integrated_lufs: Option<f64>,
     pub sample_peak: f64,
     pub album_lufs: Option<f64>,

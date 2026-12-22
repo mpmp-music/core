@@ -14,10 +14,31 @@ pub(super) fn parse_request(json: &str) -> Result<Request, (u64, ContractError)>
     let raw: serde_json::Value =
         serde_json::from_str(json).map_err(|e| (0, json_error(&e, None)))?;
     let request_id = raw.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
-    let request =
-        Request::deserialize(&raw).map_err(|e| (request_id, data_error::<Request>(&e, &raw)))?;
+    let credential = raw
+        .pointer("/command/type")
+        .and_then(|value| value.as_str())
+        == Some("set_theaudiodb_key");
+    let public_error = |error: ContractError| {
+        if credential {
+            let input = raw.pointer("/command/key").and_then(|value| value.as_str());
+            let field = error.details.field.as_deref();
+            if error.code != ErrorCode::UnknownField
+                || input.zip(field).is_some_and(|(key, field)| {
+                    !key.is_empty() && field.split(['.', '[', ']']).any(|segment| segment == key)
+                })
+            {
+                return ContractError::invalid(
+                    ErrorCode::InvalidRequest,
+                    "invalid credential command",
+                );
+            }
+        }
+        error
+    };
+    let request = Request::deserialize(&raw)
+        .map_err(|e| (request_id, public_error(data_error::<Request>(&e, &raw))))?;
     if request.command != Command::Unknown {
-        check_no_dropped_fields(&raw, &request).map_err(|e| (request_id, e))?;
+        check_no_dropped_fields(&raw, &request).map_err(|e| (request_id, public_error(e)))?;
     }
     Ok(request)
 }

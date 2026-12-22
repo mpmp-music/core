@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mpmp_media_io::ByteSource;
 
 use crate::decode::{Decoder, Seek, Side};
-use crate::{EngineError, FrameRange};
+use crate::{Channel, EngineError, FrameRange, Loudness, Meter, MeterState};
 
 /// Buckets in every waveform.
 pub const WAVEFORM_BUCKETS: usize = 2048;
@@ -59,15 +59,20 @@ pub struct WaveformChannel {
 /// computes its waveform: of the whole track, or with `range` of that part of the file (a
 /// track of a CUE sheet; source frames, as [`TrackRef::range`](crate::TrackRef::range)
 /// plays it). Checks `cancel` before every packet: `Ok(None)` once it is set. Fails when the
-/// source cannot be opened or decoded, also part-way through (corrupt packets are skipped,
-/// as in playback).
+/// source cannot be opened or decoded, including loss of packets part-way through.
 pub fn compute_waveform(
     source: Arc<dyn ByteSource>,
     extension: Option<&str>,
     range: Option<FrameRange>,
     cancel: &AtomicBool,
 ) -> Result<Option<Waveform>, EngineError> {
-    Ok(analyze_audio(source, extension, range, cancel, true, false)?.map(|a| a.waveform.unwrap()))
+    let Some(analysis) = analyze_audio(source, extension, range, cancel, true, false)? else {
+        return Ok(None);
+    };
+    analysis
+        .waveform
+        .map(Some)
+        .ok_or_else(|| EngineError::Decode("incomplete waveform".into()))
 }
 
 /// Results of one decode pass, with either or both analyses requested.
@@ -90,74 +95,36 @@ pub fn analyze_audio(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    let mut decoder = Decoder::open(source, extension)?;
+    let decoder = Decoder::open(source, extension)?;
     let format = decoder.format().clone();
-    let channels = usize::from(format.channels);
-    if channels == 0 {
-        return Err(EngineError::Unsupported("no channels".into()));
-    }
-    let (start, end) = range.map_or((0, None), |r| (r.start, r.end));
-    let end = match (end, format.frames) {
-        (Some(end), Some(total)) => Some(end.min(total)),
-        (end, _) => end,
-    };
-    // Track frame after the last chunk, for chunks without a timestamp (as in playback).
-    let mut next_frame = 0i64;
-    let mut past_end = end.is_some_and(|end| start >= end);
-    if start > 0 && !past_end {
-        match decoder.seek(start)? {
-            Seek::Landed(landed) => next_frame = landed as i64,
-            Seek::PastEnd => past_end = true,
-        }
-    }
-    let length = end
+    let bounds = AnalysisBounds::new(range, format.frames);
+    let length = bounds
+        .end
         .or(format.frames)
-        .map(|end| end.saturating_sub(start))
+        .map(|end| end.saturating_sub(bounds.start))
         .filter(|&n| n > 0);
     let mix = Mix::new(decoder.sides());
     let mut acc = waveform.then(|| Accumulator::new(mix.outputs(), length));
-    let mut meter = if loudness {
-        let map = decoder
-            .loudness_channels()
-            .ok_or_else(|| EngineError::Unsupported("unknown loudness channel layout".into()))?;
-        Some(crate::loudness::Meter::new(format.sample_rate, map)?)
-    } else {
-        None
-    };
+    let mut pcm = AnalysisPcm::new(decoder, bounds)?;
+    let mut meter = loudness
+        .then(|| loudness_meter(&pcm.decoder, None))
+        .transpose()?;
     let mut measured_frames = 0u64;
     let mut decoded = Vec::new();
-    while !past_end {
+    while !pcm.past_end {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let chunk = decoder.next_chunk(&mut decoded)?;
-        if loudness && decoder.analysis_incomplete {
-            return Err(EngineError::Decode(
-                "incomplete audio cannot be measured for loudness".into(),
-            ));
-        }
-        let Some(chunk) = chunk else {
+        let Some(samples) = pcm.next(&mut decoded, loudness)? else {
             break;
         };
-        // The frame trimmer of playback (player.rs `produce`): frames before the start
-        // (for a whole track, before track frame 0: codec delay that was not trimmed
-        // already) and from the end on are left out.
-        let frames = (decoded.len() / channels) as i64;
-        let first = chunk.start_frame.unwrap_or(next_frame);
-        next_frame = first + frames;
-        let from = (start as i64 - first).clamp(0, frames) as usize;
-        let to = end.map_or(frames, |end| (end as i64 - first).clamp(0, frames)) as usize;
-        let samples = &decoded[from * channels..to.max(from) * channels];
-        measured_frames += (samples.len() / channels) as u64;
+        measured_frames += (samples.len() / pcm.packet_channels) as u64;
         if let Some(meter) = &mut meter {
-            meter.push(samples)?;
+            pcm.push_loudness(meter, samples)?;
         }
         if let Some(acc) = &mut acc {
-            for frame in samples.chunks_exact(channels) {
-                acc.push(mix.apply(frame));
-            }
+            pcm.push_waveform(acc, &mix, samples);
         }
-        past_end = end.is_some_and(|end| next_frame >= end as i64);
     }
     if let Some(expected) = length
         && expected != measured_frames
@@ -169,13 +136,465 @@ pub fn analyze_audio(
         );
     }
     Ok(Some(AudioAnalysis {
-        waveform: acc.map(|acc| Waveform {
-            sample_rate: format.sample_rate,
+        waveform: pcm.finish_waveform(acc),
+        loudness: meter
+            .map(|meter| pcm.finish_loudness(meter, length))
+            .transpose()?,
+    }))
+}
+
+/// Progress on a track's playback timeline (frame zero is the start of its CUE
+/// range, if present). The state contains exactly the PCM preceding `next_frame`.
+#[derive(Debug)]
+pub struct LoudnessCheckpoint {
+    pub next_frame: u64,
+    pub state: MeterState,
+}
+
+/// The result of resumable loudness analysis.
+#[derive(Debug)]
+pub enum LoudnessAnalysis {
+    Complete(Loudness),
+    Cancelled(LoudnessCheckpoint),
+}
+
+/// Called with the next track frame and the state immediately before that frame.
+pub type LoudnessCheckpointCallback<'a> = dyn FnMut(u64, &MeterState) + 'a;
+
+/// Decode native PCM and continue measuring loudness from a saved checkpoint.
+/// Pass the same source version and range used to create the checkpoint. A fresh
+/// measurement uses `None`. Checks cancellation between packets, including while
+/// decoding and discarding the prefix. A cancelled call returns the last measured
+/// frame boundary and its state. The callback borrows the state at packet boundaries,
+/// about every 60 seconds of newly measured audio.
+///
+/// Resume seeks with playback preroll, extended for the MP3 bit reservoir, and
+/// discards PCM before the checkpoint frame. Codecs with persistent history, such
+/// as AAC with perceptual noise substitution, can produce slightly different PCM
+/// after a seek. For an unavailable or late seek, analysis replays from the
+/// original playback start.
+pub fn analyze_loudness_resumable(
+    source: Arc<dyn ByteSource>,
+    extension: Option<&str>,
+    range: Option<FrameRange>,
+    resume: Option<LoudnessCheckpoint>,
+    cancel: &AtomicBool,
+    mut checkpoint: Option<&mut LoudnessCheckpointCallback<'_>>,
+) -> Result<LoudnessAnalysis, EngineError> {
+    let mut last_checkpoint = resume.as_ref().map_or(0, |saved| saved.next_frame);
+    let mut observe = |packet: LoudnessPacket<'_>| {
+        let measured = packet.state.measured_frames();
+        if let Some(callback) = checkpoint.as_deref_mut()
+            && measured - last_checkpoint >= u64::from(packet.state.sample_rate()) * 60
+        {
+            callback(measured, packet.state);
+            last_checkpoint = measured;
+        }
+    };
+    analyze_loudness_observed(
+        source,
+        extension,
+        range,
+        LoudnessWork {
+            resume,
+            cancel,
+            waveform: false,
+            observe: &mut observe,
+        },
+    )
+    .map(|(result, _)| result)
+}
+
+/// The PCM measured after a packet (before fetching the next packet).
+pub struct LoudnessPacket<'a> {
+    pub state: &'a MeterState,
+    pub total_frames: Option<u64>,
+}
+
+pub struct LoudnessWork<'a> {
+    pub resume: Option<LoudnessCheckpoint>,
+    pub cancel: &'a AtomicBool,
+    /// Collect the waveform in this decode when starting at the beginning.
+    pub waveform: bool,
+    pub observe: &'a mut dyn FnMut(LoudnessPacket<'_>),
+}
+
+pub fn analyze_loudness_observed(
+    source: Arc<dyn ByteSource>,
+    extension: Option<&str>,
+    range: Option<FrameRange>,
+    work: LoudnessWork<'_>,
+) -> Result<(LoudnessAnalysis, Option<Waveform>), EngineError> {
+    let LoudnessWork {
+        resume,
+        cancel,
+        waveform,
+        observe,
+    } = work;
+    let (next_frame, state) = match resume {
+        Some(saved) if saved.state.measured_frames() == saved.next_frame => {
+            (saved.next_frame, Some(saved.state))
+        }
+        Some(_) => {
+            return Err(EngineError::Decode(
+                "loudness checkpoint frame does not match state".into(),
+            ));
+        }
+        None => (0, None),
+    };
+    let decoder = Decoder::open(source.clone(), extension)?;
+    let format = decoder.format();
+    let bounds = AnalysisBounds::new(range, format.frames);
+    let total_frames = bounds
+        .end
+        .or(format.frames)
+        .map(|end| end.saturating_sub(bounds.start))
+        .filter(|&n| n > 0);
+    let mix = Mix::new(decoder.sides());
+    let mut acc =
+        (waveform && next_frame == 0).then(|| Accumulator::new(mix.outputs(), total_frames));
+    let mut meter = loudness_meter(&decoder, state)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok((cancelled_loudness(meter), None));
+    }
+    // A skipped packet makes measured frame counts diverge from timestamps.
+    // Replay the trimmer for such checkpoints instead of seeking by that count.
+    let mut pcm = if next_frame > 0 && meter.state().analysis_incomplete {
+        let mut pcm = AnalysisPcm::new(decoder, bounds)?;
+        pcm.resume_skip = next_frame;
+        pcm
+    } else {
+        AnalysisPcm::resume(decoder, source, extension, range, next_frame)?
+    };
+    let mut decoded = Vec::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok((cancelled_loudness(meter), None));
+        }
+        let Some(samples) = pcm.next(&mut decoded, true)? else {
+            break;
+        };
+        pcm.push_loudness(&mut meter, samples)?;
+        if let Some(acc) = &mut acc {
+            pcm.push_waveform(acc, &mix, samples);
+        }
+        observe(LoudnessPacket {
+            state: meter.state(),
+            total_frames,
+        });
+    }
+    if pcm.resume_skip != 0 || pcm.resume_seek_pending {
+        return Err(EngineError::Decode(
+            "loudness checkpoint is past the end of the track".into(),
+        ));
+    }
+    let waveform = pcm.finish_waveform(acc);
+    Ok((
+        LoudnessAnalysis::Complete(pcm.finish_loudness(meter, total_frames)?),
+        waveform,
+    ))
+}
+
+fn cancelled_loudness(meter: Meter) -> LoudnessAnalysis {
+    let state = meter.into_state();
+    LoudnessAnalysis::Cancelled(LoudnessCheckpoint {
+        next_frame: state.measured_frames(),
+        state,
+    })
+}
+
+fn loudness_meter(decoder: &Decoder, state: Option<MeterState>) -> Result<Meter, EngineError> {
+    let rate = decoder.format().sample_rate;
+    let channels = usize::from(decoder.format().channels);
+    let native = decoder
+        .loudness_channels()
+        .filter(|map| map.len() == channels && Meter::supports_channels(channels));
+    // Unknown speaker positions have no reliable surround or LFE weights.
+    // Measure the signal heard on a stereo output instead. Keep mono mono.
+    let map = native.unwrap_or(if channels == 1 {
+        &[Channel::Center]
+    } else {
+        &[Channel::Left, Channel::Right]
+    });
+    let mut meter = if let Some(state) = state {
+        let widened = state.analysis_incomplete
+            && channels == 1
+            && state.channel_map() == [Channel::Left, Channel::Right];
+        if state.sample_rate() != rate || (state.channel_map() != map && !widened) {
+            return Err(EngineError::Decode(
+                "loudness checkpoint format does not match source".into(),
+            ));
+        }
+        Meter::from_state(state)
+    } else {
+        Meter::new(rate, map)?
+    };
+    if native.is_none() {
+        meter.mark_incomplete();
+    }
+    Ok(meter)
+}
+
+#[derive(Clone, Copy)]
+struct AnalysisBounds {
+    start: u64,
+    end: Option<u64>,
+}
+
+impl AnalysisBounds {
+    fn new(range: Option<FrameRange>, total: Option<u64>) -> Self {
+        let (start, end) = range.map_or((0, None), |r| (r.start, r.end));
+        let end = match (end, total) {
+            (Some(end), Some(total)) => Some(end.min(total)),
+            (end, _) => end,
+        };
+        Self { start, end }
+    }
+}
+
+struct AnalysisPcm {
+    decoder: Decoder,
+    bounds: AnalysisBounds,
+    channels: usize,
+    packet_channels: usize,
+    stereo: Vec<f32>,
+    // Source frame after the last chunk, for chunks without timestamps.
+    next_frame: i64,
+    past_end: bool,
+    resume_skip: u64,
+    resume_seek_pending: bool,
+    emitted: bool,
+}
+
+impl AnalysisPcm {
+    fn new(mut decoder: Decoder, bounds: AnalysisBounds) -> Result<Self, EngineError> {
+        let mut landed = 0;
+        let mut past_end = bounds.end.is_some_and(|end| bounds.start >= end);
+        if bounds.start > 0 && !past_end {
+            match decoder.seek(bounds.start)? {
+                Seek::Landed(frame) => landed = frame,
+                Seek::PastEnd => past_end = true,
+            }
+        }
+        Self::at(decoder, bounds, landed, past_end)
+    }
+
+    fn at(
+        decoder: Decoder,
+        bounds: AnalysisBounds,
+        landed: u64,
+        past_end: bool,
+    ) -> Result<Self, EngineError> {
+        let channels = usize::from(decoder.format().channels);
+        if channels == 0 {
+            return Err(EngineError::Unsupported("no channels".into()));
+        }
+        Ok(Self {
+            decoder,
+            bounds,
+            channels,
+            packet_channels: channels,
+            stereo: Vec::new(),
+            next_frame: landed as i64,
+            past_end,
+            resume_skip: 0,
+            resume_seek_pending: false,
+            emitted: false,
+        })
+    }
+
+    fn resume(
+        mut decoder: Decoder,
+        source: Arc<dyn ByteSource>,
+        extension: Option<&str>,
+        range: Option<FrameRange>,
+        next_frame: u64,
+    ) -> Result<Self, EngineError> {
+        let bounds = AnalysisBounds::new(range, decoder.format().frames);
+        if next_frame != 0
+            && source.is_seekable()
+            && let Some(target) = bounds.start.checked_add(next_frame)
+            && bounds.end.is_none_or(|end| target <= end)
+        {
+            // Inside the first preroll window of a CUE track, use the same
+            // decoder start as its initial analysis.
+            let original_start = bounds.start.saturating_sub(decoder.preroll_frames());
+            let preroll_start = target
+                .saturating_sub(decoder.loudness_preroll_frames())
+                .max(original_start);
+            if let Ok(Seek::Landed(landed)) = decoder.seek_to_frame(preroll_start)
+                && landed <= preroll_start
+            {
+                let mut pcm = Self::at(
+                    decoder,
+                    AnalysisBounds {
+                        start: target,
+                        ..bounds
+                    },
+                    landed,
+                    false,
+                )?;
+                pcm.resume_seek_pending = landed < target;
+                return Ok(pcm);
+            }
+            // A failed or late seek may have moved the reader. Reopen for replay.
+            decoder = Decoder::open(source, extension)?;
+        }
+        let mut pcm = Self::new(decoder, bounds)?;
+        pcm.resume_skip = next_frame;
+        Ok(pcm)
+    }
+
+    fn push_waveform(&mut self, acc: &mut Accumulator, mix: &Mix, samples: &[f32]) {
+        let samples = if self.packet_channels == self.channels {
+            samples
+        } else {
+            crate::decode::remix_pcm(
+                samples,
+                self.packet_channels,
+                self.channels,
+                &mut self.stereo,
+            );
+            &self.stereo
+        };
+        for frame in samples.chunks_exact(self.channels) {
+            acc.push(mix.apply(frame));
+        }
+    }
+
+    fn push_loudness(&mut self, meter: &mut Meter, samples: &[f32]) -> Result<(), EngineError> {
+        if self.decoder.analysis_incomplete {
+            meter.mark_incomplete();
+        }
+        let outputs = meter.state().channel_map().len();
+        if outputs == self.packet_channels {
+            return meter.push(samples);
+        }
+        if self.packet_channels <= 2 {
+            return meter.push_switched(samples, self.packet_channels, &mut self.stereo);
+        }
+        self.stereo.clear();
+        crate::dsp::map_channels(samples, self.channels, outputs, &mut self.stereo);
+        meter.push(&self.stereo)
+    }
+
+    /// A measurement can tolerate loss, but a waveform with missing frames
+    /// would place later audio at the wrong position in the full-track cache.
+    fn finish_waveform(&self, acc: Option<Accumulator>) -> Option<Waveform> {
+        if self.decoder.reader_error.is_some() || self.decoder.skipped_frames.is_some() {
+            return None;
+        }
+        acc.map(|acc| Waveform {
+            sample_rate: self.decoder.format().sample_rate,
             frames: acc.frames,
             channels: acc.finish(),
-        }),
-        loudness: meter.map(crate::loudness::Meter::finish).transpose()?,
-    }))
+        })
+    }
+
+    fn finish_loudness(
+        self,
+        mut meter: Meter,
+        total: Option<u64>,
+    ) -> Result<Loudness, EngineError> {
+        let frames = meter.state().measured_frames();
+        if self.decoder.analysis_incomplete {
+            meter.mark_incomplete();
+        }
+        if let Some(error) = self.decoder.reader_error {
+            // A chained stream only advertises the length of the first link.
+            let expected = total.filter(|_| !self.decoder.stream_reset);
+            if !sufficient_loudness_coverage(frames, expected, meter.state().sample_rate()) {
+                return Err(error);
+            }
+        }
+        if frames == 0 && meter.state().analysis_incomplete {
+            return Err(EngineError::Decode("no decodable PCM frames".into()));
+        }
+        if let Some(lost) = self.decoder.skipped_frames {
+            // A clean EOF can follow a stream of bad packets. If the track
+            // length is unknown, use packet durations when available.
+            let expected = total.or_else(|| (lost > 0).then(|| frames.saturating_add(lost)));
+            if !sufficient_loudness_coverage(frames, expected, meter.state().sample_rate()) {
+                return Err(EngineError::Decode(
+                    "too much audio lost to corrupt packets".into(),
+                ));
+            }
+        }
+        meter.finish()
+    }
+
+    fn next<'a>(
+        &mut self,
+        decoded: &'a mut Vec<f32>,
+        loudness: bool,
+    ) -> Result<Option<&'a [f32]>, EngineError> {
+        if self.past_end {
+            return Ok(None);
+        }
+        let chunk = self.decoder.read_chunk(decoded, loudness && self.emitted)?;
+        let Some(mut chunk) = chunk else {
+            // Some readers convert a truncated final packet to ordinary EOF.
+            // Only compare against a declared sample count, never an estimate.
+            if self.decoder.reader_error.is_none()
+                && self.decoder.skipped_frames.is_none()
+                && self
+                    .decoder
+                    .declared_frames
+                    .is_some_and(|end| i128::from(self.next_frame) < i128::from(end))
+            {
+                let error = EngineError::Decode("stream ended before its declared length".into());
+                if !loudness || !self.emitted {
+                    return Err(error);
+                }
+                self.decoder.analysis_incomplete = true;
+                self.decoder.reader_error = Some(error);
+            }
+            return Ok(None);
+        };
+        // Preserve mono/stereo packets for the native meter. For other
+        // changes we only know speaker positions in the initial layout.
+        if self.channels > 2 || chunk.channels > 2 {
+            self.decoder.map_to_initial(decoded, &mut chunk);
+        }
+        self.packet_channels = chunk.channels;
+        // The frame trimmer of playback (player/worker.rs `produce`). Remove any
+        // codec delay still present, PCM before the CUE start, and PCM at/after its end.
+        let frames = (decoded.len() / self.packet_channels) as i64;
+        let first = chunk.start_frame.unwrap_or(self.next_frame);
+        self.next_frame = first + frames;
+        if self.resume_seek_pending && i128::from(self.next_frame) >= i128::from(self.bounds.start)
+        {
+            self.resume_seek_pending = false;
+        }
+        let from = (i128::from(self.bounds.start) - i128::from(first)).clamp(0, i128::from(frames))
+            as usize;
+        let to = self.bounds.end.map_or(frames as usize, |end| {
+            (i128::from(end) - i128::from(first)).clamp(0, i128::from(frames)) as usize
+        });
+        self.past_end = self
+            .bounds
+            .end
+            .is_some_and(|end| i128::from(self.next_frame) >= i128::from(end));
+        let to = to.max(from);
+        // Replay counts the actual output of the original trimmer, including on
+        // streams with irregular packet timestamps.
+        let skip = self.resume_skip.min((to - from) as u64);
+        self.resume_skip -= skip;
+        let trimmed =
+            &decoded[(from + skip as usize) * self.packet_channels..to * self.packet_channels];
+        self.emitted |= !trimmed.is_empty();
+        Ok(Some(trimmed))
+    }
+}
+
+/// Minimum measured prefix after a reader interruption. Use the actual CUE
+/// range where known, otherwise require 30 seconds of decoded audio.
+pub fn sufficient_loudness_coverage(frames: u64, total: Option<u64>, rate: u32) -> bool {
+    rate > 0
+        && match total {
+            Some(total) if total > 0 => frames >= total - total / 10,
+            _ => frames >= 30 * u64::from(rate),
+        }
 }
 
 /// How the stream's channels become the waveform's one or two.
@@ -518,3 +937,6 @@ mod tests {
         assert_eq!((l, r), (1.0, MIX_SIDE), "clamped");
     }
 }
+
+#[cfg(test)]
+mod loudness_resume_tests;

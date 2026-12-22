@@ -1,6 +1,130 @@
 {
   "cases": [
     {
+      "name": "artist cover defaults to the most represented album group",
+      "query": {"type": "artist_cover", "name": "Ａ"},
+      "expected": {"album": "a\u001falbum", "track": 2}
+    },
+    {
+      "name": "artist cover retries the same album without reducing participation",
+      "query": {"type": "artist_cover", "view": "person", "name": "a", "exclude": [2]},
+      "expected": {"album": "a\u001falbum", "track": 4}
+    },
+    {
+      "name": "artist cover skips exhausted albums",
+      "query": {"type": "artist_cover", "view": "album_group", "name": "A", "exclude": [4, 2]},
+      "expected": {"album": "a\u001fbeta", "track": 8}
+    },
+    {
+      "name": "artist cover ignores unavailable art",
+      "query": {"type": "artist_cover", "view": "person", "name": "B"},
+      "expected": {"album": null, "track": null}
+    },
+    {
+      "expected": {
+        "gain_data": ["failed"]
+      },
+      "name": "failed loudness is distinct from pending",
+      "query": {
+        "tracks": [4],
+        "type": "track_rows"
+      }
+    },
+    {
+      "expected": {
+        "needed": false
+      },
+      "name": "loudness skips a failed file version",
+      "query": {
+        "list": {
+          "context": {
+            "tracks": [4],
+            "type": "tracks"
+          },
+          "type": "context"
+        },
+        "type": "loudness_needed"
+      }
+    },
+    {
+      "expected": {
+        "gain_data": [
+          "tags",
+          "measured",
+          "none"
+        ]
+      },
+      "name": "track rows classify gain data",
+      "query": {
+        "tracks": [
+          1,
+          2,
+          3
+        ],
+        "type": "track_rows"
+      }
+    },
+    {
+      "expected": {
+        "needed": true
+      },
+      "name": "loudness needed in the library",
+      "query": {
+        "list": {
+          "type": "library"
+        },
+        "type": "loudness_needed"
+      }
+    },
+    {
+      "empty": true,
+      "expected": {
+        "needed": false
+      },
+      "name": "loudness needed in an empty library",
+      "query": {
+        "list": {
+          "type": "library"
+        },
+        "type": "loudness_needed"
+      }
+    },
+    {
+      "expected": {
+        "needed": false
+      },
+      "name": "loudness needed for explicit covered tracks",
+      "query": {
+        "list": {
+          "context": {
+            "tracks": [
+              1,
+              2
+            ],
+            "type": "tracks"
+          },
+          "type": "context"
+        },
+        "type": "loudness_needed"
+      }
+    },
+    {
+      "expected": {
+        "needed": true
+      },
+      "name": "loudness needed for an unfiltered smart query",
+      "query": {
+        "list": {
+          "context": {
+            "query": {},
+            "type": "query"
+          },
+          "type": "context"
+        },
+        "type": "loudness_needed"
+      }
+    },
+    {
       "expected": {
         "ids": [
           6,
@@ -3087,6 +3211,109 @@
       }
     },
     {
+      "expected": {
+        "albums": [],
+        "artists": [],
+        "ids": [],
+        "next_offset": null,
+        "offset": 0,
+        "total": 0,
+        "totals": [
+          0,
+          0,
+          0
+        ]
+      },
+      "name": "names scope excludes genre-only trigram hits",
+      "query": {
+        "fields": "names",
+        "kind": "tracks",
+        "limit": 10,
+        "text": "jazz",
+        "type": "search"
+      }
+    },
+    {
+      "expected": {
+        "albums": [],
+        "artists": [],
+        "ids": [],
+        "next_offset": null,
+        "offset": 0,
+        "total": 5,
+        "totals": [
+          0,
+          5,
+          0
+        ]
+      },
+      "name": "album count query uses names scope for track total",
+      "query": {
+        "fields": "names",
+        "kind": "albums",
+        "limit": 0,
+        "text": "album",
+        "type": "search"
+      }
+    },
+    {
+      "expected": {
+        "albums": [],
+        "artists": [],
+        "ids": [
+          4,
+          2,
+          8
+        ],
+        "next_offset": null,
+        "offset": 2,
+        "total": 5,
+        "totals": [
+          5,
+          6,
+          1
+        ]
+      },
+      "name": "names scope fallback page includes track artist hits",
+      "query": {
+        "fields": "names",
+        "kind": "tracks",
+        "limit": 3,
+        "offset": 2,
+        "text": "a",
+        "type": "search"
+      }
+    },
+    {
+      "expected": {
+        "needed": false
+      },
+      "name": "names scope loudness excludes genre-only hits",
+      "query": {
+        "list": {
+          "context": {
+            "fields": "names",
+            "text": "jazz",
+            "type": "search"
+          },
+          "type": "context"
+        },
+        "type": "loudness_needed"
+      }
+    },
+    {
+      "expected": {
+        "error": "unknown_variant"
+      },
+      "name": "unsupported search scope is rejected",
+      "query": {
+        "fields": "future",
+        "limit": 10,
+        "text": "jazz",
+        "type": "search"
+      }
+    },
+    {
       "name": "mixed search offset is rejected",
       "query": {
         "type": "search",
@@ -3183,6 +3410,7 @@
     {
       "artist": "Z",
       "genre": "Jazz",
+      "gain_data": "tags",
       "id": 1,
       "lossless": true,
       "path": "z.flac",
@@ -3198,6 +3426,8 @@
     {
       "artist": "A",
       "genre": "ＪＡＺＺ",
+      "gain_data": "measured",
+      "has_cover": true,
       "id": 2,
       "path": "a2.flac",
       "tags": {
@@ -3224,6 +3454,8 @@
     {
       "artist": "A",
       "genre": "́",
+      "gain_data": "failed",
+      "has_cover": true,
       "id": 4,
       "path": "a1.flac",
       "tags": {
@@ -3252,6 +3484,7 @@
       "artist": "B",
       "available": false,
       "genre": "Jazz",
+      "has_cover": true,
       "id": 7,
       "path": "missing.flac",
       "tags": {
@@ -3266,6 +3499,7 @@
       "album": "Beta",
       "artist": "A",
       "genre": "Jazz",
+      "has_cover": true,
       "id": 8,
       "path": "a3.flac",
       "title": "ｶﾞ",

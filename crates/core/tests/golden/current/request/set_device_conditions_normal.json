@@ -1,0 +1,9 @@
+{
+  "request_id": 82,
+  "idempotency_key": null,
+  "command": {
+    "type": "set_device_conditions",
+    "power": "normal",
+    "thermal": "normal"
+  }
+}

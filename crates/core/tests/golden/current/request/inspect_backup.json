@@ -1,0 +1,8 @@
+{
+  "request_id": 125,
+  "idempotency_key": null,
+  "command": {
+    "type": "inspect_backup",
+    "path": "/music/collection.mpmpbackup"
+  }
+}

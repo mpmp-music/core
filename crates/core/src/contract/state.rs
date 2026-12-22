@@ -118,6 +118,8 @@ pub struct AudioSettings {
     pub muted: bool,
     pub volume_mode: VolumeMode,
     pub replay_gain: ReplayGainSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_policy: Option<LoudnessPolicy>,
     #[serde(default)]
     pub output: Option<OutputSettings>,
 }
@@ -207,11 +209,12 @@ pub struct PositionInfo {
     pub rate: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct QueueSummary {
     pub revision: QueueRevision,
     /// Entries in the queue.
     pub entry_count: u32,
+    /// Zero-based index in queue order, or null when the current entry is detached.
     pub current_index: Option<u32>,
     /// Candidate for Next, even while stopped; null when no successor exists.
     /// Does not skip unavailable tracks. Feature `queue_candidates`.
@@ -221,6 +224,35 @@ pub struct QueueSummary {
     /// Repeat one holds the current entry; Next bypasses repeat one.
     #[serde(default)]
     pub natural_next_entry: Option<EntryId>,
+    /// Consecutive predicted failures in natural play order, starting at natural_next_entry.
+    /// Omitted when empty. Reordering can change this list before playback advances.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_upcoming: Vec<EntryId>,
+    /// The origin of the queue, when known. Edits can change its order and size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<QueueContextInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QueueContextInfo {
+    pub kind: QueueContextKind,
+    /// Album title, playlist name, or search text, when available. Localize the kind separately.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueueContextKind {
+    Album,
+    AllTracks,
+    Playlist,
+    Query,
+    Search,
+    Tracks,
+    /// Decode-only fallback for a value this build does not know; never send it.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

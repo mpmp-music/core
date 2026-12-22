@@ -2,9 +2,18 @@
   "type": "albums",
   "albums": [
     {
+      "index_key": "K",
+      "work_grouping": "auto",
+      "works": false,
       "key": "miren dalen\u001fkites of brass",
       "title": "Kites of Brass",
       "artist": "Miren Dalen",
+      "artists": [
+        {
+          "key": "person:v1:9534d53acedcff35f87de4c0d30a5eb5427b91bd3a14145bb7492ec103f86876",
+          "name": "Miren Dalen"
+        }
+      ],
       "year": 1959,
       "track_count": 5,
       "disc_count": 1,
@@ -13,6 +22,8 @@
       "added_at_ms": 1745000000000
     },
     {
+      "work_grouping": "auto",
+      "works": false,
       "key": "\u001f",
       "title": "",
       "artist": null,

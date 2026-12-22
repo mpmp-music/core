@@ -17,8 +17,8 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    EntryId, PlayContext, PlaylistId, RepeatMode, ReplayGainMode, ReplayGainSettings, TrackId,
-    TrackQuery,
+    EntryId, PlayContext, PlaylistId, RepeatMode, ReplayGainMode, ReplayGainSettings, SearchFields,
+    TrackId, TrackQuery,
 };
 
 pub(crate) const STATE_VERSION: u64 = 1;
@@ -69,6 +69,8 @@ pub(crate) enum SavedContext {
     },
     Search {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields: Option<SearchFields>,
     },
     /// The contract (v1) `TrackQuery` JSON.
     Query {
@@ -93,6 +95,12 @@ pub(crate) struct SavedAudio {
     pub muted: bool,
     #[serde(default, deserialize_with = "lenient")]
     pub replay_gain: Option<SavedReplayGain>,
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub loudness_policy: Option<crate::contract::LoudnessPolicy>,
     #[serde(default, deserialize_with = "lenient_output")]
     pub output: Option<SavedOutput>,
 }
@@ -135,6 +143,7 @@ impl Default for SavedAudio {
             volume: 1.0,
             muted: false,
             replay_gain: None,
+            loudness_policy: None,
             output: None,
         }
     }
@@ -182,7 +191,10 @@ impl SavedContext {
             PlayContext::Tracks { tracks } => SavedContext::Tracks {
                 tracks: tracks.iter().map(|t| t.0).collect(),
             },
-            PlayContext::Search { text } => SavedContext::Search { text: text.clone() },
+            PlayContext::Search { text, fields } => SavedContext::Search {
+                text: text.clone(),
+                fields: *fields,
+            },
             PlayContext::Query { query } => SavedContext::Query {
                 query: serde_json::to_value(query).ok()?,
             },
@@ -199,7 +211,10 @@ impl SavedContext {
             SavedContext::Tracks { tracks } => PlayContext::Tracks {
                 tracks: tracks.iter().map(|&t| TrackId(t)).collect(),
             },
-            SavedContext::Search { text } => PlayContext::Search { text: text.clone() },
+            SavedContext::Search { text, fields } => PlayContext::Search {
+                text: text.clone(),
+                fields: *fields,
+            },
             SavedContext::Query { query } => PlayContext::Query {
                 query: serde_json::from_value::<TrackQuery>(query.clone()).ok()?,
             },
@@ -345,7 +360,11 @@ impl StateFile {
         Ok(())
     }
 
-    /// Shutdown drains the latest pending snapshot before the core exits.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Drain the latest pending snapshot before shutdown or a restore.
     pub fn finish(&mut self) {
         self.writer.take();
     }
@@ -463,7 +482,7 @@ impl StateFile {
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, &self.path)
+        crate::actor::backup::save_newer(&tmp, &self.path, false)
     }
 }
 
@@ -493,6 +512,21 @@ fn temp_path(path: &Path) -> PathBuf {
 #[cfg(all(test, feature = "desktop-fs"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_search_context_round_trips_with_and_without_fields() {
+        for fields in [None, Some(SearchFields::All), Some(SearchFields::Names)] {
+            let context = PlayContext::Search {
+                text: "song".into(),
+                fields,
+            };
+            let saved = SavedContext::from_contract(&context).unwrap();
+            let json = serde_json::to_value(saved).unwrap();
+            assert_eq!(json.get("fields").is_some(), fields.is_some());
+            let restored: SavedContext = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.to_contract(), Some(context));
+        }
+    }
 
     #[test]
     fn blocked_disk_write_does_not_block_submission_and_only_latest_pending_state_is_written() {
@@ -554,6 +588,7 @@ mod tests {
                 repeat: Some(SavedRepeat::All),
             },
             audio: SavedAudio {
+                loudness_policy: None,
                 output: None,
                 volume: 0.5,
                 muted: true,

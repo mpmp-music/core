@@ -1,0 +1,25 @@
+{
+  "about": "The names an artist's photo is searched by, in order, and whether a person found by each may be bound without the user's choice. The core (crates/core metadata/artist_online/resolve.rs search_names) uses them for automatic lookups and manual searches; the Android host's test may read them too. Inside the brackets, parts that start with a role or version word (CV, Vo., feat., prod., Live, Remastered, 現場, ...) are skipped, and so is a part equal to an earlier one after folding case, width and traditional Chinese.",
+  "cases": [
+    {"name": "Adele", "names": [["Adele", true]]},
+    {"name": "BTS（防弹少年团）", "names": [["BTS（防弹少年团）", true], ["BTS", true], ["防弹少年团", false]]},
+    {"name": "Studio Killers（x）", "names": [["Studio Killers（x）", true], ["Studio Killers", true], ["x", false]]},
+    {"name": "Original Love（オリジナル・ラブ）", "names": [["Original Love（オリジナル・ラブ）", true], ["Original Love", true], ["オリジナル・ラブ", false]]},
+    {"name": "A (B) C", "names": [["A (B) C", true], ["A C", true], ["B", false]]},
+    {"name": "X (a)(b)(c)", "names": [["X (a)(b)(c)", true], ["X", true], ["a", false], ["b", false]]},
+    {"name": "Song (Remastered 2011)", "names": [["Song (Remastered 2011)", true], ["Song", true]]},
+    {"name": "Song (Remastered)", "names": [["Song (Remastered)", true], ["Song", true]]},
+    {"name": "MC HotDog（热狗）", "names": [["MC HotDog（热狗）", true], ["MC HotDog", true], ["热狗", false]]},
+    {"name": "某某（CV：悠木碧）", "names": [["某某（CV：悠木碧）", true], ["某某", true]]},
+    {"name": "Miren (Live)", "names": [["Miren (Live)", true], ["Miren", true]]},
+    {"name": "Miren (feat. Kai)", "names": [["Miren (feat. Kai)", true], ["Miren", true]]},
+    {"name": "周杰伦（現場）", "names": [["周杰伦（現場）", true], ["周杰伦", true]]},
+    {"name": "王俊凯（TFBOYS）", "names": [["王俊凯（TFBOYS）", true], ["王俊凯", true], ["TFBOYS", false]]},
+    {"name": "x (X)", "names": [["x (X)", true], ["x", true]]},
+    {"name": "【Vo.初音ミク】", "names": [["【Vo.初音ミク】", true]]},
+    {"name": "(B)", "names": [["(B)", true], ["B", false]]},
+    {"name": "某成员（TFBOYS）", "names": [["某成员（TFBOYS）", true], ["某成员", true], ["TFBOYS", false]]},
+    {"name": "張學友（张学友）", "names": [["張學友（张学友）", true], ["張學友", true]]},
+    {"name": "Ann（Bea）（Cid）（Dot）", "names": [["Ann（Bea）（Cid）（Dot）", true], ["Ann", true], ["Bea", false], ["Cid", false]]}
+  ]
+}

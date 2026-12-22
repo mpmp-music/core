@@ -544,7 +544,7 @@ fn read_record(
             cue: None,
             based_on: None,
             based_on_revision: None,
-            artists_only: false,
+            tags_only: false,
             file_identity: None,
         })),
         Err(err) => {

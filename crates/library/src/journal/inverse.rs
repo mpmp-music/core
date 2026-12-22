@@ -11,6 +11,7 @@ pub(crate) enum Inverse {
     Loved(Vec<(i64, bool)>),
     Playlist(PlaylistId, PlaylistOp),
     Root(RootId, RootOp),
+    AlbumWorkGrouping(i64, crate::WorkGrouping),
     /// Write these values back into these files (a tag edit's undo, or redo): done by a
     /// tag job (`crate::tags::job`), never inside an undo's transaction.
     Tags(Vec<FileTags>),

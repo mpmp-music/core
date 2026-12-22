@@ -1,4 +1,6 @@
 use super::*;
+use crate::catalog::convert::search_fields_value;
+use mpmp_library::{ArtistView, Page, SearchKind};
 
 impl Browse for Library {
     fn tracks(&self, ids: &[TrackId]) -> Result<Vec<TrackInfo>, ContractError> {
@@ -31,8 +33,14 @@ impl Browse for Library {
                 Ok(None) => return Err(album_not_found(key)),
                 Err(e) => return Err(library_error(e)),
             },
-            PlayContext::Search { text } => self
-                .search(text, CONTEXT_LIMIT)
+            PlayContext::Search { text, fields } => self
+                .search_page_with_fields(
+                    text,
+                    Some(SearchKind::Tracks),
+                    Page::new(0, MAX_CONTEXT_TRACKS),
+                    ArtistView::AlbumGroup,
+                    search_fields_value(*fields, "command.context.fields")?,
+                )
                 .map_err(library_error)?
                 .tracks
                 .iter()
@@ -56,5 +64,22 @@ impl Browse for Library {
     fn query(&self, query: &Query) -> QueryResult {
         self.run_query(query)
             .unwrap_or_else(|error| QueryResult::Err { error })
+    }
+
+    fn play_context_label(&self, context: &PlayContext) -> Option<String> {
+        match context {
+            PlayContext::Album { key } => self
+                .album_page(&AlbumKey(key.clone()), mpmp_library::Page::new(0, 0))
+                .ok()
+                .flatten()
+                .map(|album| album.summary.title)
+                .filter(|title| !title.is_empty()),
+            PlayContext::Playlist { playlist, .. } => self
+                .playlist(mpmp_library::PlaylistId(playlist.0))
+                .ok()
+                .flatten()
+                .map(|playlist| playlist.name),
+            _ => None,
+        }
     }
 }

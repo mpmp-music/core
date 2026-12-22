@@ -1,5 +1,5 @@
 {
-  "request_id": 76,
+  "request_id": 77,
   "idempotency_key": null,
   "command": {
     "type": "resolve_cover_recovery",

@@ -248,6 +248,7 @@ fn names(events: &[EventEnvelope]) -> Vec<&'static str> {
         .map(|e| match &e.event {
             Event::JobProgress { .. } => "job_progress",
             Event::TracksChanged { .. } => "tracks_changed",
+            Event::PlaylistsChanged { .. } => "playlists_changed",
             Event::ActionsChanged => "actions_changed",
             Event::JobFinished { .. } => "job_finished",
             Event::LibraryChanged => "library_changed",

@@ -5,8 +5,13 @@ use mpmp_storage::*;
 use std::{
     fs::{File, Metadata},
     io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -14,9 +19,25 @@ pub(crate) struct RecordingStorage {
     pub(crate) calls: Mutex<Vec<(&'static str, PathBuf)>>,
     deny: Option<PathBuf>,
     space_error: bool,
+    scan_workers: Option<NonZeroUsize>,
+    open_delay: Duration,
+    active_opens: AtomicUsize,
+    max_concurrent_opens: AtomicUsize,
 }
 
 impl RecordingStorage {
+    pub(crate) fn for_scan(workers: usize, open_delay: Duration) -> Self {
+        Self {
+            scan_workers: NonZeroUsize::new(workers),
+            open_delay,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn max_concurrent_opens(&self) -> usize {
+        self.max_concurrent_opens.load(Ordering::Acquire)
+    }
+
     fn record(&self, operation: &'static str, path: &Path) {
         self.calls
             .lock()
@@ -33,6 +54,11 @@ impl RecordingStorage {
 }
 
 impl LibraryStorage for RecordingStorage {
+    fn scan_workers(&self) -> NonZeroUsize {
+        self.scan_workers
+            .unwrap_or_else(|| DesktopStorage.scan_workers())
+    }
+
     fn canonical(&self, path: &Path) -> io::Result<LocalPath> {
         self.record("canonical", path);
         if self.deny.as_deref() == Some(path) {
@@ -70,6 +96,19 @@ impl LibraryStorage for RecordingStorage {
     }
     fn open_regular(&self, path: &Path, checked: bool) -> StorageResult<OpenedRegular> {
         self.record("open_regular", path);
+        struct ActiveOpen<'a>(&'a AtomicUsize);
+        impl Drop for ActiveOpen<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let active = self.active_opens.fetch_add(1, Ordering::AcqRel) + 1;
+        self.max_concurrent_opens
+            .fetch_max(active, Ordering::AcqRel);
+        let _guard = ActiveOpen(&self.active_opens);
+        if !self.open_delay.is_zero() {
+            std::thread::sleep(self.open_delay);
+        }
         DesktopStorage.open_regular(path, checked)
     }
     fn entry_id(&self, path: &Path) -> io::Result<EntryId> {

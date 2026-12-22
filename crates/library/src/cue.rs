@@ -363,6 +363,9 @@ pub(crate) fn cue_meta(
     };
     let mut meta = base.clone();
     meta.embedded_cue = None;
+    meta.artist_mbids.retain(|entry| {
+        entry.role == crate::metadata::artist_tags::ALBUM && get("ALBUMARTIST").is_none()
+    });
     let mut tags: Vec<(String, String)> = base
         .tags
         .iter()
@@ -381,13 +384,36 @@ pub(crate) fn cue_meta(
     or(&mut meta.title, "TITLE");
     or(&mut meta.artist, "ARTIST");
     if let Some(performer) = get("ARTIST") {
+        let people = crate::person::split_credits(&[performer.as_str()], 0);
         meta.artists = Some(crate::person::ArtistList::new(
-            [performer.as_str()],
+            people.iter().map(String::as_str),
             crate::ArtistListSource::CuePerformer,
         ));
     }
     or(&mut meta.album, "ALBUM");
     or(&mut meta.album_artist, "ALBUMARTIST");
+    for (display_key, sort_key, slot) in [
+        ("TITLE", "TITLESORT", &mut meta.title_sort),
+        ("ARTIST", "ARTISTSORT", &mut meta.artist_sort),
+        ("ALBUM", "ALBUMSORT", &mut meta.album_sort),
+        (
+            "ALBUMARTIST",
+            "ALBUMARTISTSORT",
+            &mut meta.album_artist_sort,
+        ),
+    ] {
+        if let Some(sort) = get(sort_key) {
+            *slot = Some(sort);
+        } else if get(display_key).is_some() {
+            *slot = None;
+        }
+    }
+    or(&mut meta.composer, "COMPOSER");
+    or(&mut meta.work, "WORK");
+    or(&mut meta.movement, "MOVEMENTNAME");
+    if let Some(show) = get("SHOWMOVEMENT") {
+        meta.show_movement = is_true(&show);
+    }
     or(&mut meta.genre, "GENRE");
     if let Some(year) = get("DATE").as_deref().and_then(leading_year) {
         meta.year = Some(year);

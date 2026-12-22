@@ -1,0 +1,20 @@
+{
+  "type": "artist_image",
+  "image": {
+    "type": "custom",
+    "revision": "custom-rev",
+    "width": 1024,
+    "height": 768
+  },
+  "status": {
+    "mode": "custom",
+    "revision": "r-artist-choice",
+    "state": "ready",
+    "job": null,
+    "stage": null,
+    "provider": null,
+    "updated_at_ms": null,
+    "retry_at_ms": null,
+    "error": null
+  }
+}

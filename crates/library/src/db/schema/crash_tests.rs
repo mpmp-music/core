@@ -283,19 +283,17 @@ fn failed_second_open_preserves_live_sqlite_posix_locks_and_wal_visibility() {
     live.inner
         .writer
         .run(|conn| {
-            conn.pragma_update(None, "user_version", 13)?;
-            conn.pragma_update(None, "application_id", 0)?;
+            conn.pragma_update(None, "user_version", super::LATEST_VERSION + 1)?;
             Ok(())
         })
         .unwrap();
     let error = open(&path, true).err().unwrap();
-    assert!(error.to_string().contains("Stop other library writers"));
+    assert_eq!(error.code(), "schema_too_new");
     drop(error);
     live.inner
         .writer
         .run(|conn| {
-            conn.pragma_update(None, "application_id", APPLICATION_ID)?;
-            conn.pragma_update(None, "user_version", 1)?;
+            conn.pragma_update(None, "user_version", super::LATEST_VERSION)?;
             conn.execute("INSERT INTO meta VALUES('parent',7)", [])?;
             Ok(())
         })

@@ -1,0 +1,8 @@
+{
+  "type": "artist_cover",
+  "view": "album_group",
+  "name": "Miren Dalen",
+  "exclude": [
+    1201
+  ]
+}

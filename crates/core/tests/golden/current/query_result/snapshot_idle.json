@@ -3,8 +3,9 @@
   "snapshot": {
     "seq": 0,
     "contract_version": 1,
-    "contract_minor": 0,
+    "contract_minor": 2,
     "features": [
+      "artist_cover_fallback",
       "multi_artist",
       "cover_edit",
       "playback_limits",
@@ -16,18 +17,32 @@
       "cue",
       "edit_tags",
       "automatic_loudness",
+      "loudness_policy",
+      "loudness_queue",
+      "loudness_partial",
+      "loudness_needed",
       "paused_navigation",
       "track_rows",
       "album_paging",
       "search_paging",
       "enqueue_expected_current",
+      "move_after_current",
       "playlist_playback_guards",
       "release_root",
       "queue_candidates",
       "structured_signal_path",
       "job_queries",
       "action_details",
-      "scan_error_codes"
+      "scan_error_codes",
+      "library_sections",
+      "album_work_grouping",
+      "playback_lyrics",
+      "lyrics_offset",
+      "metadata_providers",
+      "metadata_candidate_preview",
+      "artist_images",
+      "metadata_custom_files",
+      "backup_restore"
     ],
     "now_ms": 112,
     "state": "stopped",
@@ -53,6 +68,7 @@
         "fallback_preamp_db": -6.0,
         "prevent_clipping": true
       },
+      "loudness_policy": "on_import",
       "output": {
         "selection": {
           "type": "system_default"

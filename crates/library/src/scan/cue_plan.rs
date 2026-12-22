@@ -56,6 +56,7 @@ impl Scanner<'_> {
             };
             match std::fs::metadata(&path) {
                 Ok(metadata) if metadata.is_file() => sheets.push(Found {
+                    display_path: None,
                     file_identity: self
                         .inner
                         .storage
@@ -95,7 +96,12 @@ impl Scanner<'_> {
         let mut present: HashSet<String> = files.iter().map(|f| f.rel_path.clone()).collect();
         for sheet in sheets {
             self.check_root(root.id)?;
-            let Ok(bytes) = read_limited(&root.path.join(&sheet.rel_path)) else {
+            let Ok(bytes) = read_limited(
+                self.inner,
+                &mut self.timing.open,
+                &root.path.join(&sheet.rel_path),
+                sheet.size,
+            ) else {
                 continue;
             };
             let (text, _) = decode_sheet(&bytes, forced);
@@ -130,6 +136,7 @@ impl Scanner<'_> {
                         && let Some(rel_path) = relative_path(&root.path, &path)
                     {
                         candidates.push(Found {
+                            display_path: None,
                             file_identity: None,
                             rel_path,
                             size: 0,
@@ -140,7 +147,7 @@ impl Scanner<'_> {
                 }
                 candidates.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
                 let Resolved::Audio(target) =
-                    AudioIndex::new(&candidates).resolve(&root.path, dir, name)
+                    AudioIndex::new(&candidates).resolve(&root.path, dir, name, None)
                 else {
                     continue;
                 };
@@ -168,6 +175,7 @@ impl Scanner<'_> {
                     self.progress.total_estimate += 1;
                 }
                 files.push(Found {
+                    display_path: None,
                     file_identity: self
                         .inner
                         .storage
@@ -199,6 +207,7 @@ impl Scanner<'_> {
         base: &TrackMeta,
         encoding: Option<&'static Encoding>,
     ) {
+        self.record_display(file);
         self.batch.upserts.push(TrackRecord {
             root_id: root.id,
             rel_path: file.rel_path.clone(),
@@ -217,20 +226,22 @@ impl Scanner<'_> {
             // Tags of sheet tracks are not edited (`cue_track`): no row to guard.
             based_on: None,
             based_on_revision: None,
-            artists_only: false,
+            tags_only: false,
             file_identity: file.file_identity,
         });
     }
 
-    pub(super) fn guard_cut(&mut self, old: Option<&KnownCue>, file: &Found, sheet: &Found) {
+    pub(super) fn guard_cut(
+        &mut self,
+        old: Option<&KnownCue>,
+        file: &Found,
+        sheet: &Found,
+        known: &KnownRows,
+    ) {
         if let Some(record) = self.batch.upserts.last_mut() {
             record.based_on_revision = old.map(|k| k.revision);
             record.based_on = old.map(|k| (k.size, k.mtime_ms));
-            record.artists_only = old.is_some_and(|k| {
-                k.rel_path == file.rel_path
-                    && (k.size, k.mtime_ms) == (file.size, file.mtime_ms)
-                    && (k.cue_size, k.cue_mtime_ms) == (sheet.size, sheet.mtime_ms)
-            });
+            record.tags_only = old.is_some_and(|k| same_cut(k, file, sheet, known));
         }
     }
 
@@ -244,6 +255,7 @@ impl Scanner<'_> {
         files: &[Found],
         forced: Option<&'static Encoding>,
         known: &KnownRows,
+        provider_names: Option<&HashSet<String>>,
     ) -> Result<SheetPlan> {
         let index = AudioIndex::new(files);
         let mut plan = SheetPlan::default();
@@ -252,7 +264,8 @@ impl Scanner<'_> {
         for found in sheets {
             self.check_root(root.id)?;
             let path = root.path.join(&found.rel_path);
-            let bytes = match read_limited(&path) {
+            let bytes = match provider_sheet_bytes(self.inner, &mut self.timing.open, &path, found)
+            {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     tracing::warn!(%err, path = %path.display(), "cannot read CUE sheet");
@@ -263,9 +276,13 @@ impl Scanner<'_> {
                     );
                     // Its tracks and files are left as they are.
                     for ((sheet, _), cue) in &known.cues {
-                        if cue.available && *sheet == found.rel_path {
+                        if *sheet == found.rel_path {
+                            // Grant loss can hide cuts with queued work. A failed
+                            // read cannot prove them gone or restore ownership.
                             plan.kept.push(cue.id);
-                            plan.claimed.insert(cue.rel_path.clone());
+                            if cue.available {
+                                plan.claimed.insert(cue.rel_path.clone());
+                            }
                         }
                     }
                     continue;
@@ -282,20 +299,24 @@ impl Scanner<'_> {
                 Err(_) => {
                     self.error(&path, ScanErrorCode::ReaderPanicked, "CUE reader panicked");
                     for ((sheet, _), cue) in &known.cues {
-                        if cue.available && *sheet == found.rel_path {
+                        if *sheet == found.rel_path {
+                            // Grant loss can hide cuts with queued work. A failed
+                            // read cannot prove them gone or restore ownership.
                             plan.kept.push(cue.id);
-                            plan.claimed.insert(cue.rel_path.clone());
+                            if cue.available {
+                                plan.claimed.insert(cue.rel_path.clone());
+                            }
                         }
                     }
                     continue;
                 }
             };
-            let dir = parent_dir(&found.rel_path);
+            let dir = parent_dir(found.display());
             let mut targets = Vec::with_capacity(sheet.files.len());
             let mut missing = Vec::new();
             for name in &sheet.files {
                 self.check_root(root.id)?;
-                targets.push(match index.resolve(&root.path, dir, name) {
+                targets.push(match index.resolve(&root.path, dir, name, provider_names) {
                     Resolved::Audio(rel_path) => Some(rel_path),
                     Resolved::Other => None,
                     Resolved::Missing => {
@@ -343,7 +364,7 @@ impl Scanner<'_> {
                 .filter(|cut| targets.get(cut.file).is_some_and(Option::is_some))
                 .collect();
             let n = plan.sheets.len();
-            let stem = file_stem(&found.rel_path).to_lowercase();
+            let stem = file_stem(found.display()).to_lowercase();
             for target in targets.iter().flatten() {
                 if !cuts
                     .iter()
@@ -351,7 +372,7 @@ impl Scanner<'_> {
                 {
                     continue;
                 }
-                let preferred = file_stem(target).to_lowercase() == stem;
+                let preferred = index.display_stems.get(target.as_str()) == Some(&stem);
                 match claims.get(target) {
                     Some(&(was_preferred, _)) if was_preferred || !preferred => {}
                     _ => {
@@ -447,49 +468,75 @@ impl Scanner<'_> {
         seen.extend(plan.kept.iter().copied());
         let by_path: HashMap<&str, &Found> =
             files.iter().map(|f| (f.rel_path.as_str(), f)).collect();
-        // Each audio file is read at most once, and only when a track of it changed.
-        let mut metas: HashMap<String, Option<TrackMeta>> = HashMap::new();
-        for (n, sheet) in plan.sheets.iter().enumerate() {
-            for cut in &sheet.cuts {
-                self.check_root(root.id)?;
-                let Some(target) = &sheet.targets[cut.file] else {
-                    continue;
-                };
-                if plan.owner.get(target) != Some(&n) {
-                    continue;
-                }
-                let Some(&file) = by_path.get(target.as_str()) else {
-                    continue;
-                };
-                let key = (sheet.found.rel_path.clone(), cut.number);
-                let old = known.cues.get(&key);
+        let cuts = || {
+            plan.sheets.iter().enumerate().flat_map(|(n, sheet)| {
+                let by_path = &by_path;
+                sheet.cuts.iter().filter_map(move |cut| {
+                    let target = sheet.targets[cut.file].as_ref()?;
+                    if plan.owner.get(target) != Some(&n) {
+                        return None;
+                    }
+                    let file = *by_path.get(target.as_str())?;
+                    let old = known.cues.get(&(sheet.found.rel_path.clone(), cut.number));
+                    let same = old.is_some_and(|old| same_cut(old, file, &sheet.found, known));
+                    Some((sheet, cut, file, old, same))
+                })
+            })
+        };
+        // A metadata-only refresh can skip audio properties only if every cut
+        // being read has a stored, unchanged boundary.
+        let properties_needed: HashSet<_> = cuts()
+            .filter(|(_, _, _, old, same)| {
+                !same || old.is_some_and(|row| !row.artists_complete && !row.tags_pending)
+            })
+            .map(|(_, _, file, _, _)| file.rel_path.as_str())
+            .collect();
+        // Schedule each changed source once, in order of its first dependent cut.
+        let mut scheduled = HashSet::new();
+        let files: Vec<_> = cuts()
+            .filter(|(_, _, file, old, same)| {
+                !(*same && old.is_some_and(|old| old.artists_complete && !old.tags_pending))
+                    && scheduled.insert(file.rel_path.as_str())
+            })
+            .map(|(_, _, file, _, _)| (file, properties_needed.contains(file.rel_path.as_str())))
+            .collect();
+        self.with_audio_reads(root, forced, &files, |scanner, reads| {
+            let mut metas = HashMap::new();
+            for (sheet, cut, file, old, tags_only) in cuts() {
+                scanner.check_root(root.id)?;
                 if let Some(old) = old {
                     seen.insert(old.id);
-                    if old.artists_complete
-                        && old.rel_path == file.rel_path
-                        && (old.size, old.mtime_ms) == (file.size, file.mtime_ms)
-                        && (old.cue_size, old.cue_mtime_ms)
-                            == (sheet.found.size, sheet.found.mtime_ms)
-                    {
-                        self.keep_unchanged(old.id, old.available, old.has_folder_art, file);
-                        self.flush_if_full()?;
+                    if old.artists_complete && !old.tags_pending && tags_only {
+                        scanner.keep_unchanged(old.id, old.available, old.has_folder_art, file);
+                        scanner.flush_if_full()?;
                         continue;
                     }
                 }
-                let people_only = old.is_some_and(|old| {
-                    old.rel_path == file.rel_path
-                        && (old.size, old.mtime_ms) == (file.size, file.mtime_ms)
-                        && (old.cue_size, old.cue_mtime_ms)
-                            == (sheet.found.size, sheet.found.mtime_ms)
-                });
-                let meta = metas.entry(target.clone()).or_insert_with(|| {
-                    let path = root.path.join(target);
-                    match read_audio(self.inner, &path, forced) {
-                        Ok(meta) => Some(meta),
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    metas.entry(file.rel_path.as_str())
+                {
+                    let meta = match reads.read(scanner, file)? {
+                        Ok(meta) => {
+                            scanner.backfill_hidden_file(
+                                root,
+                                file,
+                                known.files.get(&file.rel_path),
+                                &meta,
+                            );
+                            Some(meta)
+                        }
                         Err(err) => {
+                            let path = root.path.join(&file.rel_path);
                             tracing::warn!(%err, path = %path.display(), "cannot read audio file");
-                            if !people_only {
-                                self.error(
+                            if let Some(row) = known
+                                .files
+                                .get(&file.rel_path)
+                                .filter(|row| row.hidden && row.tags_pending)
+                            {
+                                scanner.batch.failed_tags.push((row.id, row.revision));
+                            }
+                            if !tags_only {
+                                scanner.error(
                                     &path,
                                     audio_error_code(&err),
                                     format_args!("cannot read audio file: {err}"),
@@ -497,40 +544,127 @@ impl Scanner<'_> {
                             }
                             None
                         }
-                    }
-                });
+                    };
+                    entry.insert(meta);
+                }
                 // An unreadable file: existing rows keep their old data.
-                let Some(meta) = meta.as_ref() else {
+                let Some(meta) = &metas[file.rel_path.as_str()] else {
+                    if let Some(row) = old.filter(|row| row.tags_pending) {
+                        scanner.batch.failed_tags.push((row.id, row.revision));
+                    }
+                    scanner.flush_if_full()?;
                     continue;
                 };
                 if !usable(cut, meta) {
                     continue;
                 }
                 let cut = bounded_cut(cut, meta);
-                self.push_cut(root, file, &sheet.found, &cut, meta, sheet.encoding);
-                self.guard_cut(old, file, &sheet.found);
-                if people_only {
+                scanner.push_cut(root, file, &sheet.found, &cut, meta, sheet.encoding);
+                scanner.guard_cut(old, file, &sheet.found, known);
+                if tags_only {
                     if let Some(old) = old {
-                        self.keep_unchanged(old.id, old.available, old.has_folder_art, file);
+                        scanner.keep_unchanged(old.id, old.available, old.has_folder_art, file);
                     }
                 } else {
-                    self.count_upsert(old.is_some());
+                    scanner.count_upsert(old.is_some());
                 }
-                self.flush_if_full()?;
-                self.tick();
+                scanner.flush_if_full()?;
+                scanner.tick();
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
 /// Reads a sheet file, at most [`MAX_SHEET_BYTES`] of it.
-fn read_limited(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_limited(
+    inner: &Inner,
+    open: &mut Duration,
+    path: &Path,
+    size: u64,
+) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    open_regular(inner, open, path)?
         .take(MAX_SHEET_BYTES)
         .read_to_end(&mut bytes)?;
+    // SAF can return a regular descriptor that ends early. A partial sheet
+    // must never replace a cached sheet or establish that a cut disappeared.
+    // Unknown listing lengths are represented by zero.
+    if (bytes.len() as u64) < size.min(MAX_SHEET_BYTES) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "short CUE sheet",
+        ));
+    }
     Ok(bytes)
+}
+
+#[derive(Default)]
+pub(crate) struct ProviderSheets {
+    entries: std::collections::VecDeque<CachedSheet>,
+    bytes: usize,
+}
+
+struct CachedSheet {
+    path: PathBuf,
+    size: u64,
+    modified_ms: i64,
+    bytes: Arc<[u8]>,
+}
+
+fn provider_sheet_bytes(
+    inner: &Inner,
+    open: &mut Duration,
+    path: &Path,
+    sheet: &Found,
+) -> std::io::Result<Arc<[u8]>> {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 256;
+    if sheet.display_path.is_none() || !sheet.same_stamp(sheet.size, sheet.mtime_ms) {
+        return read_limited(inner, open, path, sheet.size).map(Arc::from);
+    }
+    {
+        let mut cache = inner
+            .provider_sheets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = cache.entries.iter().position(|entry| entry.path == path) {
+            let entry = cache.entries.remove(index).expect("found CUE entry");
+            if sheet.same_stamp(entry.size, entry.modified_ms) {
+                let bytes = entry.bytes.clone();
+                cache.entries.push_back(entry);
+                return Ok(bytes);
+            }
+            cache.bytes -= entry.bytes.len();
+        }
+    }
+    let bytes: Arc<[u8]> = read_limited(inner, open, path, sheet.size)?.into();
+    if bytes.len() <= MAX_BYTES {
+        let mut cache = inner
+            .provider_sheets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while cache.bytes + bytes.len() > MAX_BYTES || cache.entries.len() >= MAX_ENTRIES {
+            if let Some(removed) = cache.entries.pop_front() {
+                cache.bytes -= removed.bytes.len();
+            }
+        }
+        cache.bytes += bytes.len();
+        cache.entries.push_back(CachedSheet {
+            path: path.to_owned(),
+            size: sheet.size,
+            modified_ms: sheet.mtime_ms,
+            bytes: bytes.clone(),
+        });
+    }
+    Ok(bytes)
+}
+
+fn same_cut(old: &KnownCue, file: &Found, sheet: &Found, known: &KnownRows) -> bool {
+    old.rel_path == file.rel_path
+        && file.same_stamp(old.size, old.mtime_ms)
+        && file.same_display(known, old.id)
+        && sheet.same_stamp(old.cue_size, old.cue_mtime_ms)
 }
 
 /// Whether a cut track is in its file as read: one that starts at or after the file's end
@@ -601,29 +735,35 @@ pub(super) enum Resolved {
 
 /// The walked audio files, for resolving `FILE` names.
 pub(super) struct AudioIndex<'a> {
-    exact: HashSet<&'a str>,
+    exact: HashMap<&'a str, &'a str>,
     /// Lower-case `rel_path` → `rel_path`.
     folded: HashMap<String, &'a str>,
     /// (lower-case folder, lower-case stem) → `rel_path`s, in [`AUDIO_EXTENSIONS`] order.
     stems: HashMap<(String, String), Vec<&'a str>>,
+    display_stems: HashMap<&'a str, String>,
 }
 
 impl<'a> AudioIndex<'a> {
     pub(super) fn new(files: &'a [Found]) -> Self {
         let mut index = AudioIndex {
-            exact: HashSet::with_capacity(files.len()),
+            exact: HashMap::with_capacity(files.len()),
             folded: HashMap::with_capacity(files.len()),
             stems: HashMap::new(),
+            display_stems: HashMap::with_capacity(files.len()),
         };
         for file in files {
-            let rel = file.rel_path.as_str();
-            index.exact.insert(rel);
-            index.folded.entry(rel.to_lowercase()).or_insert(rel);
+            let rel = file.display();
+            let key = file.rel_path.as_str();
+            index.exact.entry(rel).or_insert(key);
+            index.folded.entry(rel.to_lowercase()).or_insert(key);
             let key = (
                 parent_dir(rel).to_lowercase(),
                 file_stem(rel).to_lowercase(),
             );
             index.stems.entry(key).or_default().push(rel);
+            index
+                .display_stems
+                .insert(file.rel_path.as_str(), file_stem(rel).to_lowercase());
         }
         let rank = |rel: &str| {
             let ext = rel
@@ -643,18 +783,23 @@ impl<'a> AudioIndex<'a> {
     /// audio file in the same folder with the same stem and another extension (a sheet
     /// written for `x.wav` next to `x.flac`). An absolute name is looked up by its file
     /// name in the sheet's folder.
-    fn resolve(&self, root: &Path, dir: &str, name: &str) -> Resolved {
+    fn resolve(
+        &self,
+        root: &Path,
+        dir: &str,
+        name: &str,
+        provider_names: Option<&HashSet<String>>,
+    ) -> Resolved {
         let Some(rel) = cue_relative_path(dir, name) else {
             return Resolved::Missing;
         };
-        if self.exact.contains(rel.as_str()) {
-            return Resolved::Audio(rel);
+        if let Some(found) = self.exact.get(rel.as_str()) {
+            return Resolved::Audio((*found).to_owned());
         }
         if let Some(found) = self.folded.get(&rel.to_lowercase()) {
             return Resolved::Audio((*found).to_owned());
         }
-        let path = root.join(&rel);
-        if path.is_file() {
+        if provider_names.map_or_else(|| root.join(&rel).is_file(), |names| names.contains(&rel)) {
             return Resolved::Other;
         }
         let key = (
@@ -662,7 +807,7 @@ impl<'a> AudioIndex<'a> {
             file_stem(&rel).to_lowercase(),
         );
         match self.stems.get(&key).and_then(|list| list.first()) {
-            Some(found) => Resolved::Audio((*found).to_owned()),
+            Some(found) => Resolved::Audio(self.exact[found].to_owned()),
             None => {
                 let compact = |s: &str| {
                     s.chars()
@@ -671,12 +816,12 @@ impl<'a> AudioIndex<'a> {
                         .collect::<String>()
                 };
                 let wanted = compact(file_stem(&rel));
-                let mut matches = self.exact.iter().filter(|p| {
+                let mut matches = self.exact.keys().filter(|p| {
                     parent_dir(p).eq_ignore_ascii_case(parent_dir(&rel))
                         && compact(file_stem(p)) == wanted
                 });
                 match (matches.next(), matches.next()) {
-                    (Some(found), None) => Resolved::Audio((*found).to_owned()),
+                    (Some(found), None) => Resolved::Audio(self.exact[found].to_owned()),
                     _ => Resolved::Missing,
                 }
             }

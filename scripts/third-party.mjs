@@ -22,7 +22,41 @@ function unusualTokens(license) {
 const MPL = 'MPL-2.0, unmodified';
 const CHOICE = 'Multiple licenses, MIT or Apache-2.0 selected';
 const BUILD = 'Build tool only, not distributed';
+const CDLA = 'CDLA-Permissive-2.0, unmodified root certificate data. Section 2.1 requires the full agreement with the data.';
+const RING = 'Retain both Apache-2.0 and ISC and all bundled notices.';
+const rootData = new Set(['webpki-roots', 'webpki-root-certs']);
+const notices = new Map();
+const mitNotices = new Set([
+  'reqwest', 'httpdate', 'rustls', 'rustls-pki-types', 'tokio-rustls', 'hyper-rustls',
+  'rustls-platform-verifier', 'rustls-native-certs', 'async-compression', 'compression-core',
+  'compression-codecs',
+]);
+// The top-level ring LICENSE is an index. Keep all referenced terms and the
+// bundled third-party notices, including the separate fiat-crypto license.
+const ringNotices = [
+  'LICENSE', 'LICENSE-BoringSSL', 'LICENSE-other-bits',
+  'src/polyfill/once_cell/LICENSE-APACHE', 'src/polyfill/once_cell/LICENSE-MIT',
+  'third_party/fiat/LICENSE',
+];
+function collectNotice(pkg) {
+  const roots = rootData.has(pkg.name);
+  let files;
+  if (roots || pkg.name === 'rustls-webpki') files = ['LICENSE'];
+  else if (pkg.name === 'ring') files = ringNotices;
+  else if (mitNotices.has(pkg.name)) files = ['LICENSE-MIT'];
+  else return;
+  for (const file of files) {
+    const terms = readFileSync(resolve(dirname(pkg.manifest_path), file), 'utf8').replace(/\r\n/g, '\n');
+    if (!terms.trim() || (roots && !terms.includes('Community Data License Agreement')))
+      throw new Error(`Missing license text for ${pkg.name}@${pkg.version}`);
+    // Merge only identical texts, keeping every package and path.
+    if (!notices.has(terms)) notices.set(terms, new Set());
+    notices.get(terms).add(`${pkg.name} ${pkg.version} / ${file}`);
+  }
+}
 function note(row) {
+  if (row.ecosystem === 'Cargo' && rootData.has(row.name) && row.license === 'CDLA-Permissive-2.0') return CDLA;
+  if (row.ecosystem === 'Cargo' && row.name === 'ring' && row.license === 'Apache-2.0 AND ISC') return RING;
   if (!row.license || /^(unknown|unlicensed)$/i.test(row.license)) return null;
   const unusual = unusualTokens(row.license);
   if (!unusual.length) return '';
@@ -66,6 +100,7 @@ for (const manifest of manifests) {
     seen.add(id);
     const pkg = packages.get(id);
     if (!pkg) throw new Error(`Missing Cargo package: ${id}`);
+    if (pkg.source) collectNotice(pkg);
     if (pkg.source) record(cargo, {name: pkg.name, version: pkg.version, license: pkg.license || 'unknown', source: pkg.source, scopes: new Set([manifest])});
     else if (!resolve(pkg.manifest_path).startsWith(root + '/')) throw new Error(`External path dependency needs a source declaration: ${pkg.name}`);
     // Do not filter dep_kinds.target: retain every platform. Optional dependencies are
@@ -106,6 +141,21 @@ const npmCoverage = npmRoots.length
 const noProduction = npmRoots.length
   ? 'All three lockfiles mark dependencies as dev. There are no production entries.'
   : npmCoverage;
+// Keep the full texts in the same NOTICE that both hosts already display
+// or install. Only replace this delimited section of the hand-written file.
+const begin = '=== BEGIN GENERATED ONLINE METADATA NOTICES ===';
+const end = '=== END GENERATED ONLINE METADATA NOTICES ===';
+const noticePath = resolve(root, 'NOTICE');
+const notice = readFileSync(noticePath, 'utf8').replace(/\r\n/g, '\n');
+const start = notice.indexOf(begin);
+const finish = notice.indexOf(end);
+if ((start === -1) !== (finish === -1) || finish < start)
+  throw new Error('Malformed generated section in NOTICE');
+const texts = [...notices].map(([terms, labels]) => `${[...labels].sort(compare).join('\n')}\n\n${terms}`)
+  .sort(compare).join('\n');
+const generated = `${begin}\n\n${texts}\n${end}`;
+const updated = start === -1 ? `${notice.trimEnd()}\n\n${generated}\n`
+  : notice.slice(0, start) + generated + notice.slice(finish + end.length);
 const output = `# Third-party dependency licenses
 
 Generate offline with \`node scripts/third-party.mjs\` and verify with \`node scripts/third-party.mjs --check\`.
@@ -114,7 +164,9 @@ The inventory uses the repository lockfiles and local Cargo cache without checki
 - **Cargo.** Reads ${manifests.length === 1 ? 'this repository’s workspace manifest' : 'three manifests'} with \`cargo metadata --offline --locked --format-version 1 --all-features\`. Traverses normal dependency edges recursively from each workspace member across all targets, without \`--filter-platform\`. Excludes build and dev edges and the repository's own path packages. Rust tools reachable only through build or dev edges are outside the inventory.
 - **npm.** ${npmCoverage}
 - **Review.** Common permissive licenses (${[...common].join(', ')}) require no explanation. Each other license has a reviewed explanation under “Licenses requiring explanation.” Generation and CI checks fail if an explanation is missing.
-- **Sources.** Sources are lockfile tarball URLs or Cargo source IDs. The inventory does not read local absolute paths. FFmpeg is an external fixture generation tool. The repository does not distribute its executable, so it is outside the inventory.
+- **Online artist photos.** MusicBrainz receives artist names or IDs for identity lookup. TheAudioDB receives verified MusicBrainz IDs and a user-provided credential. Its media host receives picture paths. Distribution includes no provider images. See the [Android privacy notes](https://github.com/mpmp-music/android#privacy) for the transmitted fields.
+- **Lyrics script mapping.** [han.txt](../crates/core/src/metadata/han.txt) contains single-character results from [ICU 78.2](https://github.com/unicode-org/icu/tree/release-78-2) Traditional-Simplified and Simplified-Traditional, in that order. Unicode-3.0, Copyright © 2016 and later, Unicode, Inc. and others. See [NOTICE](../NOTICE) for the permission notice. No runtime ICU dependency.
+- **Sources.** Sources are lockfile tarball URLs or Cargo source IDs. The inventory omits local absolute paths. The [packaged NOTICE](../NOTICE) includes the complete CDLA-Permissive-2.0 agreement for the root certificates, the ring licenses and bundled third-party notices, and the selected transport licenses from the locked Cargo sources. FFmpeg is an external fixture generation tool. The repository does not distribute its executable, so it is outside the inventory.
 
 Totals after merging are **${rustRows.length}** Cargo normal, **${production.length}** npm production, **${buildOnly.length}** npm build only, and **${noted.length}** requiring explanation.
 
@@ -136,6 +188,10 @@ ${production.length ? table(production) : noProduction + '\n'}
 ${table(buildOnly)}`;
 const destination = resolve(root, 'docs/THIRD-PARTY.md');
 if (check) {
+  if (notice !== updated) throw new Error('NOTICE is stale, run node scripts/third-party.mjs');
   if (readFileSync(destination, 'utf8') !== output) throw new Error('docs/THIRD-PARTY.md is stale; run node scripts/third-party.mjs');
-} else writeFileSync(destination, output);
+} else {
+  if (notice !== updated) writeFileSync(noticePath, updated);
+  writeFileSync(destination, output);
+}
 console.log(`${relative(root, destination)}: Cargo ${rustRows.length}, npm production ${production.length}, npm build ${buildOnly.length}, noted ${noted.length}${check ? ' (up to date)' : ''}`);

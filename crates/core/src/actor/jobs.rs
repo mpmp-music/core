@@ -85,6 +85,7 @@ impl Actor {
                 );
             }
             self.emit_as(None, Event::ActionsChanged);
+            self.emit_as(None, Event::PlaylistsChanged { playlists: vec![] });
             self.emit_as(None, Event::LibraryChanged);
             self.idle_track = None;
             self.refresh_idle_track();
@@ -173,7 +174,6 @@ impl Actor {
         for coverage in prepared {
             coverage.acknowledge();
         }
-        self.workers.awaiting_startup_scan = false;
         tracing::debug!(
             ?roots,
             scan = ticket.scan,
@@ -258,143 +258,24 @@ impl Actor {
         })
     }
 
-    /// Whether an automatic pass should start now: something changed, no loudness job
-    /// runs, and no library scan has just started (its results come first; a scan that
-    /// goes on and on, as when one is asked for while it runs, does not hold it back).
-    pub(super) fn automatic_ready(&self) -> bool {
-        self.workers.automatic_loudness
-            && self.workers.automatic_dirty
-            && !self.workers.awaiting_startup_scan
-            && self.workers.loudness_job.is_none()
-            && !self
-                .scans
-                .jobs
-                .values()
-                .any(|job| job.started.elapsed() < AUTOMATIC_SCAN_WAIT)
-    }
-
-    /// A pass leaves a retry it scheduled in place: tracks that failed are skipped until
-    /// they are due, and the pass's end schedules the next retry.
-    pub(super) fn start_automatic_loudness(&mut self) {
-        if !self.automatic_ready() {
-            return;
-        }
-        self.workers.automatic_dirty = false;
-        if !self.catalog.supports_loudness_scan() {
-            return;
-        }
-
-        if matches!(
-            self.catalog.query(&crate::contract::Query::Roots),
-            crate::contract::QueryResult::Roots { roots } if roots.is_empty(),
-        ) {
-            return;
-        }
-        let job = self.new_job();
-        match self.workers.loudness.start_automatic(job) {
-            Ok(()) => {
-                self.workers.loudness_job = Some((job, Origin::System));
-                self.workers.automatic_job = Some(job);
-                crate::jobs::lock(&self.job_history).start(job, JobKind::LoudnessScan);
-            }
-            Err(error) => {
-                self.note(&error);
-                self.workers.automatic_retry_at = Some(Instant::now() + Duration::from_secs(30));
-            }
-        }
-    }
-
-    /// Which tracks make up some albums changed (a folder removed or back): their
-    /// aggregates were dropped, and an automatic pass rebuilds them from the members'
-    /// statistics (decoding nothing). Loaded tracks may have lost their album gain.
+    /// Rebuild derived data after a root changes available album membership.
     pub(super) fn members_changed(&mut self) {
-        self.workers.automatic_dirty = true;
+        self.workers.loudness.library_changed();
         if self.refresh_loaded_tracks() {
             self.emit_state();
         }
     }
 
-    pub(super) fn on_loudness(&mut self, job: JobId, event: crate::loudness_scan::LoudnessEvent) {
-        let Some((id, origin)) = self.workers.loudness_job.clone() else {
-            return;
-        };
-        if id != job {
-            return;
-        }
-        // No command started an automatic pass: its events have no origin (guarantee 5).
-        let origin = (self.workers.automatic_job != Some(job)).then_some(origin);
-        match event {
-            crate::loudness_scan::LoudnessEvent::Progress { done, total } => self.emit_as(
-                origin,
-                Event::JobProgress {
-                    job,
-                    kind: JobKind::LoudnessScan,
-                    done,
-                    total,
-                },
-            ),
-            crate::loudness_scan::LoudnessEvent::Finished {
-                outcome,
-                tracks,
-                followup,
-            } => {
-                self.workers.loudness_job = None;
-                let automatic = self.workers.automatic_job.take() == Some(job);
-                if automatic {
-                    self.workers.automatic_rescan |= followup.rescan;
-                    self.workers.automatic_retry_at = match &outcome {
-                        // The pass itself failed (the library could not be read).
-                        JobOutcome::Failed { .. } => {
-                            let delay = 30u64
-                                .saturating_mul(1u64 << self.workers.automatic_failures.min(6))
-                                .min(1800);
-                            self.workers.automatic_failures =
-                                self.workers.automatic_failures.saturating_add(1);
-                            Some(Instant::now() + Duration::from_secs(delay))
-                        }
-                        // Cancelled (not by shutdown: the actor is still here): whoever
-                        // cancelled it gets a moment for what it cancelled it for (a
-                        // compatibility command refused as `job_busy` meanwhile), then a
-                        // pass goes on with what is left (also what changed meanwhile).
-                        JobOutcome::Cancelled => {
-                            self.workers.automatic_dirty = false;
-                            Some(Instant::now() + AUTOMATIC_RESUME)
-                        }
-                        _ => {
-                            self.workers.automatic_failures = 0;
-                            followup.retry_at
-                        }
-                    };
-                }
-                if !automatic {
-                    self.workers.automatic_dirty = true;
-                }
-                if let JobOutcome::Failed { error } = &outcome {
-                    self.note(error);
-                }
-                let changed = !tracks.is_empty();
-                if changed {
-                    self.refresh_loaded_tracks();
-                    self.emit_state_as(origin.clone());
-                    self.emit_as(origin.clone(), Event::TracksChanged { tracks });
-                }
-                self.emit_as(
-                    origin.clone(),
-                    Event::JobFinished {
-                        job,
-                        kind: JobKind::LoudnessScan,
-                        outcome,
-                    },
-                );
-                if changed {
-                    self.emit_as(origin, Event::LibraryChanged);
-                }
-            }
-        }
-    }
-
     /// Refresh loaded metadata copies without reopening or changing playback instances.
     pub(super) fn refresh_loaded_tracks(&mut self) -> bool {
+        self.refresh_loaded_gains(false, GainChangeReason::LibraryRefresh)
+    }
+
+    pub(super) fn refresh_loaded_gains(
+        &mut self,
+        keep_current: bool,
+        reason: GainChangeReason,
+    ) -> bool {
         let mut ids: Vec<_> = self
             .playback
             .instances
@@ -424,7 +305,7 @@ impl Actor {
             *idle = track.clone();
         }
         if gain_changed {
-            self.regain();
+            self.regain_loaded(keep_current, reason);
         }
         changed
     }
@@ -470,8 +351,13 @@ impl Actor {
                 );
                 let written = !tracks.is_empty();
                 if written {
-                    self.workers.automatic_dirty = true;
-                    if self.refresh_loaded_tracks() {
+                    self.workers.loudness.library_changed();
+                    let reason = if kind == JobKind::TagEdit {
+                        GainChangeReason::TagEdit
+                    } else {
+                        GainChangeReason::LibraryRefresh
+                    };
+                    if self.refresh_loaded_gains(false, reason) {
                         self.emit_state_as(origin.clone());
                     }
                     // The current track while stopped is shown from a copy.
@@ -499,6 +385,11 @@ impl Actor {
                             },
                         );
                     }
+                    // Cover edits and tag edits can both change the representative albums.
+                    self.emit_as(
+                        origin.clone(),
+                        Event::PlaylistsChanged { playlists: vec![] },
+                    );
                 }
                 if recorded {
                     self.emit_as(origin.clone(), Event::ActionsChanged);
@@ -513,6 +404,21 @@ impl Actor {
 
     pub(super) fn on_scan(&mut self, event: ScanEvent) {
         match event {
+            ScanEvent::TracksChanged { scan, tracks } => {
+                let origin = self
+                    .scans
+                    .jobs
+                    .get(&scan)
+                    .and_then(|job| job.origin.clone());
+                for chunk in tracks.chunks(1000) {
+                    self.emit_as(
+                        origin.clone(),
+                        Event::TracksChanged {
+                            tracks: chunk.to_vec(),
+                        },
+                    );
+                }
+            }
             ScanEvent::Diagnostics { scan, diagnostics } => {
                 if let Some(job) = self.scans.jobs.get_mut(&scan) {
                     job.diagnostics = Some(diagnostics);
@@ -538,10 +444,11 @@ impl Actor {
                 }
             }
             ScanEvent::Finished { scan, outcome } => {
+                self.workers.loudness.scan_finished();
                 // Only a scan that changed something gives an automatic pass work: one
                 // that found every file as it was (the desktop's periodic check) does not.
                 // A failed or cancelled scan may have applied part of its changes.
-                self.workers.automatic_dirty |= !matches!(
+                let changed = !matches!(
                     &outcome,
                     JobOutcome::Completed {
                         report: JobReport::Scan {
@@ -573,6 +480,11 @@ impl Actor {
                     }
                     None => (self.new_job(), None, true, None),
                 };
+                if self.workers.awaiting_startup_scan {
+                    self.baseline_loudness();
+                } else if changed {
+                    self.workers.loudness.library_changed();
+                }
                 // A rescan may invalidate derived track/album gains, including another
                 // member's album gain. Refresh the few loaded copies before publishing.
                 if self.refresh_loaded_tracks() {

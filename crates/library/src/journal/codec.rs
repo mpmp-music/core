@@ -36,6 +36,11 @@ impl Inverse {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
+            Inverse::AlbumWorkGrouping(id, mode) => {
+                out.push(11);
+                put_varint(&mut out, zigzag(*id));
+                put_text(&mut out, mode.as_str());
+            }
             Inverse::Covers(files) => {
                 out.push(9);
                 put_varint(&mut out, files.len() as u64);
@@ -177,6 +182,15 @@ impl Inverse {
     pub(crate) fn decode(data: &[u8]) -> Option<Self> {
         let (&tag, rest) = data.split_first()?;
         Some(match tag {
+            11 => {
+                let mut pos = 0;
+                let id = unzigzag(get_varint(rest, &mut pos)?);
+                let text = get_text(rest, &mut pos)?;
+                if pos != rest.len() || !matches!(text.as_str(), "auto" | "on" | "off") {
+                    return None;
+                }
+                Inverse::AlbumWorkGrouping(id, crate::WorkGrouping::parse(&text))
+            }
             8 | 9 => {
                 let mut pos = 0;
                 let count = usize::try_from(get_varint(rest, &mut pos)?).ok()?;

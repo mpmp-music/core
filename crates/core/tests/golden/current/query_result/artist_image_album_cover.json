@@ -1,0 +1,22 @@
+{
+  "type": "artist_image",
+  "image": {
+    "type": "album_cover",
+    "album_key": "miren dalen\u001fkites of brass",
+    "album_title": "Kites of Brass",
+    "art_track": 1201,
+    "cover_revision": null,
+    "revision": "r-cover"
+  },
+  "status": {
+    "mode": "album_cover",
+    "revision": "r-artist-choice",
+    "state": "ready",
+    "job": null,
+    "stage": null,
+    "provider": null,
+    "updated_at_ms": null,
+    "retry_at_ms": null,
+    "error": null
+  }
+}

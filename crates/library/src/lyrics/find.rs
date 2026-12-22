@@ -15,6 +15,7 @@ use lofty::tag::{ItemKey, Tag};
 use crate::lyrics::{Lyrics, LyricsSource, parse};
 use crate::storage_access;
 use crate::tags::encoding::decode_text_file;
+use mpmp_storage::LyricsCheck;
 
 /// The most text of lyrics read; more is taken for not being lyrics.
 pub(crate) const MAX_LYRICS_BYTES: usize = 1 << 20;
@@ -26,7 +27,9 @@ pub(crate) fn read_lyrics(
     storage: &dyn mpmp_storage::LibraryStorage,
     path: &Path,
 ) -> io::Result<Option<Lyrics>> {
-    read_lyrics_with_storage(storage, path, embedded_texts)
+    read_lyrics_with_storage(storage, path, None, |path| {
+        embedded_texts_from(storage.open_regular(path, false)?.file)
+    })
 }
 
 #[cfg(all(test, feature = "desktop-fs"))]
@@ -34,26 +37,88 @@ fn read_lyrics_with(
     path: &Path,
     embedded: impl Fn(&Path) -> Embedded,
 ) -> io::Result<Option<Lyrics>> {
-    read_lyrics_with_storage(&mpmp_fs_desktop::DesktopStorage, path, embedded)
+    read_lyrics_with_storage(&mpmp_fs_desktop::DesktopStorage, path, None, embedded)
 }
 
 type Embedded = Result<Vec<String>, Box<dyn std::error::Error>>;
 
+pub(crate) fn checked_lyrics(
+    storage: &dyn mpmp_storage::LibraryStorage,
+    path: &Path,
+    check: &LyricsCheck,
+) -> io::Result<Option<Lyrics>> {
+    if !check.current() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let source = storage
+        .open_lyrics(path, check)
+        .map_err(|_| io::Error::other("audio inaccessible"))?
+        .file;
+    let lyrics = read_lyrics_with_storage(storage, path, Some(check), move |_| {
+        embedded_texts_from(source)
+    })?;
+    if !check.current() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(lyrics)
+}
+
 fn read_lyrics_with_storage(
     storage: &dyn mpmp_storage::LibraryStorage,
     path: &Path,
-    embedded: impl Fn(&Path) -> Embedded,
+    check: Option<&LyricsCheck>,
+    embedded: impl FnOnce(&Path) -> Embedded,
 ) -> io::Result<Option<Lyrics>> {
-    for sidecar in sidecars(path)? {
-        match read_text(storage, &sidecar) {
+    let strict = check.is_some();
+    let listing = if let Some(check) = check {
+        storage.checked_sibling_files(path, check)
+    } else {
+        storage.lyrics_sibling_files(path)
+    }
+    .map_err(|_| io::Error::other("lyrics directory inaccessible"))?;
+    let candidates = match listing {
+        Some(siblings) => {
+            let stem = siblings
+                .document_name
+                .as_deref()
+                .and_then(|name| Path::new(name).file_stem());
+            if strict && stem.is_none() {
+                return Err(io::Error::other("unknown document name"));
+            }
+            let mut found: Vec<_> = siblings
+                .files
+                .into_iter()
+                .filter_map(|(name, path)| {
+                    let candidate = Path::new(&name);
+                    let ext = candidate.extension()?.to_str()?;
+                    (stem.is_some()
+                        && candidate.file_stem() == stem
+                        && ext.eq_ignore_ascii_case("lrc"))
+                    .then_some((ext != "lrc", name, path))
+                })
+                .collect();
+            found.sort();
+            found.into_iter().map(|(_, _, path)| path).collect()
+        }
+        None => sidecars(path)?,
+    };
+    for sidecar in candidates {
+        if check.is_some_and(|c| !c.current()) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        match read_text(storage, &sidecar, check) {
             Ok(Some(text)) => {
                 if let Some(lyrics) = parse(&text, LyricsSource::File) {
                     return Ok(Some(lyrics));
                 }
             }
-            Ok(None) => tracing::debug!(path = %sidecar.display(), "lyrics file too big"),
-            Err(err) => tracing::debug!(%err, path = %sidecar.display(), "cannot read lyrics file"),
+            Ok(None) => tracing::debug!("lyrics file too big"),
+            Err(_) if strict => return Err(io::Error::other("sidecar inaccessible")),
+            Err(_) => tracing::debug!("cannot read lyrics file"),
         }
+    }
+    if check.is_some_and(|c| !c.current()) {
+        return Err(io::ErrorKind::Interrupted.into());
     }
     // Tag parsers see arbitrary bytes; a panic must not reach the caller (as in scanning).
     let texts = panic::catch_unwind(AssertUnwindSafe(|| embedded(path)))
@@ -62,8 +127,9 @@ fn read_lyrics_with_storage(
         Ok(texts) => Ok(texts
             .iter()
             .find_map(|text| parse(text, LyricsSource::Embedded))),
-        Err(err) => {
-            tracing::debug!(%err, path = %path.display(), "no embedded lyrics");
+        Err(_) if strict => Err(io::Error::other("tags inaccessible")),
+        Err(_) => {
+            tracing::debug!("no embedded lyrics");
             Ok(None)
         }
     }
@@ -99,10 +165,18 @@ fn sidecars(track: &Path) -> io::Result<Vec<PathBuf>> {
 fn read_text(
     storage: &dyn mpmp_storage::LibraryStorage,
     path: &Path,
+    check: Option<&LyricsCheck>,
 ) -> crate::Result<Option<String>> {
     let mut bytes = Vec::new();
-    storage_access::open_regular(storage, path, false)?
-        .take(MAX_LYRICS_BYTES as u64 + 1)
+    let file = if let Some(check) = check {
+        storage
+            .open_lyrics(path, check)
+            .map_err(crate::LibraryError::Storage)?
+            .file
+    } else {
+        storage_access::open_regular(storage, path, false)?
+    };
+    file.take(MAX_LYRICS_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_LYRICS_BYTES {
         return Ok(None);
@@ -110,8 +184,8 @@ fn read_text(
     Ok(Some(decode_text_file(&bytes, false)))
 }
 
-fn embedded_texts(path: &Path) -> Embedded {
-    let reader = BufReader::new(File::open(path)?);
+fn embedded_texts_from(file: File) -> Embedded {
+    let reader = BufReader::new(file);
     let tagged = Probe::new(reader)
         .options(ParseOptions::new().read_properties(false))
         .guess_file_type()?

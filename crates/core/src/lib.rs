@@ -14,6 +14,8 @@ mod handle;
 mod jobs;
 mod json;
 mod loudness_scan;
+mod loudness_scheduler;
+pub mod metadata;
 mod permissions;
 mod queue;
 mod root_access;
@@ -24,7 +26,7 @@ pub use catalog::{
     Catalog, CoverArt, FileVersion, PlayRecord, PlaylistOutcome, Recorded, ScanEvent, ScanResult,
     ScanTicket, Undone,
 };
-pub use config::{CoreConfig, SubscribeOptions};
+pub use config::{CoreConfig, LoudnessClock, LoudnessRates, SubscribeOptions};
 pub use handle::{
     AgentHandle, ConfirmationSnapshot, CoreHandle, FileUndoOccupancy, ShutdownError, Subscription,
 };

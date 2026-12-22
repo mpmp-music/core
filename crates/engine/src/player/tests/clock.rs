@@ -179,6 +179,33 @@ fn pause_freezes_position_and_pending_starts_despite_clock_reset_and_wall_time()
 }
 
 #[test]
+fn callback_timing_excludes_the_gap_after_a_silent_pause() {
+    let mut h = Harness::new();
+    h.render(0, Duration::ZERO);
+    h.render(10, Duration::ZERO);
+    h.engine.pause();
+    h.render(20, Duration::ZERO);
+    if !h.engine.is_silent() {
+        h.render(30, Duration::ZERO);
+    }
+    assert!(h.engine.is_silent());
+    let before = h.engine.buffer_status().unwrap();
+    assert_eq!(before.late_callbacks, 0);
+
+    // The device stopped pulling buffers after the fade.
+    h.engine.resume();
+    h.render(20_000, Duration::ZERO);
+    let resumed = h.engine.buffer_status().unwrap();
+    assert_eq!(resumed.late_callbacks, 0);
+    assert_eq!(resumed.max_callback_gap, before.max_callback_gap);
+
+    h.render(20_060, Duration::ZERO);
+    let late = h.engine.buffer_status().unwrap();
+    assert_eq!(late.late_callbacks, 1);
+    assert_eq!(late.max_callback_gap, Duration::from_millis(60));
+}
+
+#[test]
 fn stable_large_delay_and_degraded_clock_wait_for_device_tail_before_completion() {
     for (first_delay, later_delay, tail_ms, degraded) in [
         (300, 300, 300, false),

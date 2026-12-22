@@ -78,6 +78,63 @@ fn search_uses_trigram_like_and_mixed_terms() {
 }
 
 #[test]
+fn scoped_track_search_matches_visible_names_and_counts_only_those_matches() {
+    use crate::{ArtistView, SearchFields, SearchKind};
+
+    let f = fixture();
+    let mut genre_only = meta("Fusion", "Other", "Collection");
+    genre_only.genre = Some("Echo 雾".into());
+    let mut album_artist_only = meta("Prelude", "Other", "Collection");
+    album_artist_only.album_artist = Some("Echo 雾".into());
+    upsert(
+        &f.lib,
+        vec![
+            record(f.root, "a.flac", meta("Echo 雾", "Singer", "Catalog")),
+            record(f.root, "b.flac", meta("Ballad", "Echo 雾", "Collection")),
+            record(f.root, "c.flac", meta("Brass", "Other", "Echo 雾")),
+            record(f.root, "d.flac", genre_only),
+            record(f.root, "e.flac", album_artist_only),
+            record(f.root, "f.flac", meta("Echo Coda", "Other", "Mist 雾")),
+            record(f.root, "g.flac", meta("雾 Coda", "Other", "Echo Mist")),
+        ],
+    );
+    let search = |text, kind, page, fields| {
+        f.lib
+            .search_page_with_fields(text, kind, page, ArtistView::AlbumGroup, fields)
+            .unwrap()
+    };
+    for (text, expected, default_total) in [
+        ("echo", &["Echo 雾", "Echo Coda", "Ballad"][..], 7),
+        ("雾", &["Echo 雾", "雾 Coda", "Ballad"][..], 7),
+        ("echo 雾", &["Echo 雾", "Ballad"][..], 7),
+        ("echo singer", &["Echo 雾"][..], 1),
+        ("catalog", &[][..], 1),
+    ] {
+        let all = f.lib.search(text, 20).unwrap();
+        let explicit_all = search(text, None, Page::new(0, 20), SearchFields::All);
+        assert_eq!(titles(&all), titles(&explicit_all));
+        assert_eq!(all.tracks_total, default_total, "{text}");
+
+        let names = search(text, None, Page::new(0, 20), SearchFields::Names);
+        let mut actual = titles(&names);
+        actual.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "{text}");
+        assert_eq!(names.tracks_total, names.tracks.len() as u64);
+        assert_eq!(names.albums, all.albums);
+        assert_eq!(names.artists, all.artists);
+
+        for kind in [SearchKind::Tracks, SearchKind::Albums, SearchKind::Artists] {
+            let counts = search(text, Some(kind), Page::new(0, 0), SearchFields::Names);
+            assert_eq!(counts.tracks_total, names.tracks_total);
+            assert_eq!(counts.albums_total, all.albums_total);
+            assert_eq!(counts.artists_total, all.artists_total);
+        }
+    }
+}
+
+#[test]
 fn albums_group_and_order() {
     let f = fixture();
     sample(&f);
@@ -124,10 +181,10 @@ fn albums_group_and_order() {
         names,
         [
             "ＤＪ Ｗｉｄｅ",
+            "高雲帆子",
             "Quote",
             "Various Artists",
-            "周砚舟",
-            "高雲帆子"
+            "周砚舟"
         ]
     );
     let va = artists.iter().find(|a| a.name == VARIOUS_ARTISTS).unwrap();
@@ -257,6 +314,16 @@ fn roots_overlap_encoding_and_removal() {
         played_ms: 5_000,
         ended_reason: EndedReason::Skipped,
         origin: "agent:test".into(),
+    })
+    .unwrap();
+    // A legacy failed open must not take a slot or affect the total.
+    lib.record_play(PlayEvent {
+        track_id: id,
+        context: None,
+        started_at: 3000,
+        played_ms: 0,
+        ended_reason: EndedReason::Failed,
+        origin: "ui".into(),
     })
     .unwrap();
     lib.flush().unwrap();
@@ -545,7 +612,10 @@ fn reads_do_not_wait_for_a_write_transaction() {
 /// Exercises the search query shapes on a mid-sized library; cheap enough for every run.
 #[test]
 fn search_latency_10k() {
-    search_latency(10_000);
+    search_latency(
+        10_000,
+        &[crate::SearchFields::All, crate::SearchFields::Names],
+    );
 }
 
 /// Search latency target: search < 50 ms at 100k tracks. Building the rows takes ~12 s in a debug
@@ -553,7 +623,7 @@ fn search_latency_10k() {
 #[test]
 #[ignore = "builds 100k rows (~12 s in debug); run with --ignored, preferably --release"]
 fn scale_100k_search_latency() {
-    let worst = search_latency(100_000);
+    let worst = search_latency(100_000, &[crate::SearchFields::All]);
     let budget = if cfg!(debug_assertions) {
         Duration::from_millis(100)
     } else {
@@ -574,7 +644,7 @@ fn scan_records_never_overwrite_a_row_changed_meanwhile() {
     let stale = TrackRecord {
         based_on: Some((7, 7)),
         based_on_revision: None,
-        artists_only: false,
+        tags_only: false,
         file_identity: None,
         ..record(f.root, "a.flac", meta("Stale", "A", "X"))
     };
@@ -583,7 +653,7 @@ fn scan_records_never_overwrite_a_row_changed_meanwhile() {
     let fresh = TrackRecord {
         based_on: Some((1, 1)),
         based_on_revision: None,
-        artists_only: false,
+        tags_only: false,
         file_identity: None,
         ..record(f.root, "a.flac", meta("New", "A", "X"))
     };

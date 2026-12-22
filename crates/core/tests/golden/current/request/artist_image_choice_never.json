@@ -1,0 +1,16 @@
+{
+  "request_id": 110,
+  "idempotency_key": null,
+  "command": {
+    "type": "set_metadata_choice",
+    "target": {
+      "type": "artist_image",
+      "view": "person",
+      "name": "Miren Dalen"
+    },
+    "expected_revision": "r-artist-choice",
+    "choice": {
+      "type": "never"
+    }
+  }
+}

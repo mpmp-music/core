@@ -363,7 +363,7 @@ fn close_reports_real_eof_for_short_exact_and_already_drained_tails() {
             h.shared.drained.load(Ordering::Acquire),
             if already_drained { epoch } else { 0 }
         );
-        // The manual clock is before the device tail, so only FROZEN's final
+        // The manual clock is before the device tail, so only the freeze's final
         // observation can commit EndOfQueue, even in the already-drained case.
         assert!(
             !h.engine

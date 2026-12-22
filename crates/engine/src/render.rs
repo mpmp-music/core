@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer};
 
@@ -35,7 +35,7 @@ pub(crate) struct Shared {
     pub clock: ClockSeqlock,
     /// Zero point of `ClockSample::playback_at_ns`.
     pub epoch: Instant,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub test_now_ns: AtomicU64,
     #[cfg(test)]
     pub test_observed_ns: AtomicU64,
@@ -47,6 +47,8 @@ pub(crate) struct Shared {
     pub late_callbacks: AtomicU64,
     pub callbacks: AtomicU64,
     pub max_callback_gap_us: AtomicU64,
+    /// Bumped before starting a suspended native stream, which reuses this renderer.
+    pub callback_timing_generation: AtomicU32,
     /// Frames written to the sample ring (decode thread) and taken out of it, played or
     /// discarded (renderer); their difference is what is buffered.
     pub frames_written: AtomicU64,
@@ -85,7 +87,7 @@ impl Shared {
             flush: FlushWord::new(),
             clock: ClockSeqlock::new(),
             epoch: Instant::now(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_now_ns: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             test_observed_ns: AtomicU64::new(u64::MAX),
@@ -94,6 +96,7 @@ impl Shared {
             late_callbacks: AtomicU64::new(0),
             callbacks: AtomicU64::new(0),
             max_callback_gap_us: AtomicU64::new(0),
+            callback_timing_generation: AtomicU32::new(0),
             frames_written: AtomicU64::new(0),
             frames_consumed: AtomicU64::new(0),
             frames_played: AtomicU64::new(0),
@@ -108,7 +111,7 @@ impl Shared {
     }
 
     pub fn now_ns(&self) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let now = self.test_now_ns.load(Ordering::Acquire);
             if now != u64::MAX {
@@ -131,8 +134,8 @@ pub(crate) struct EngineRenderer {
     delay_guard: DelayGuard,
     /// Current gain of the pause/resume ramp, 0.0..=1.0.
     gain: f32,
-    /// When the previous callback ran and how long its buffer lasts.
-    last_callback: Option<(std::time::Duration, std::time::Duration)>,
+    /// Native start generation, arrival time and buffer duration of the previous callback.
+    last_callback: Option<(u32, Duration, Duration)>,
     /// Playback (re)starts only once `prime_frames` are buffered or the stream has
     /// ended, so a cold start or a seek does not begin with a stutter.
     primed: bool,
@@ -236,9 +239,23 @@ impl EngineRenderer {
                 self.discard(remaining);
                 self.current = None;
             }
-            let Ok(segment) = self.segments.pop() else {
+            let Ok(&segment) = self.segments.peek() else {
                 return false;
             };
+            // Crossing a full flush un-primes even if the old audio ran
+            // out. Wait *before* committing the new generation: controls
+            // may still cancel it while we wait for enough PCM.
+            let flush = self.shared.flush.load();
+            if self.last_generation.is_some_and(|g| g < flush.lo)
+                && flush.allows(segment.generation)
+            {
+                self.gain = 0.0;
+                self.primed = false;
+                if !self.try_prime() {
+                    return false;
+                }
+            }
+            let _ = self.segments.pop();
             if !self.shared.flush.commit(segment.generation) {
                 if self.start_declick(segment.generation, segment.frames) {
                     // Its fade-out is played content: report it, so the content index
@@ -252,19 +269,6 @@ impl EngineRenderer {
                 }
                 self.discard(segment.frames);
                 continue;
-            }
-            // Crossing a full flush (seek, new track) cuts the waveform even when the old
-            // audio had already run out: the new audio fades in from silence.
-            let lo = self.shared.flush.load().lo;
-            if self
-                .last_generation
-                .is_some_and(|g| g < lo && segment.generation >= lo)
-            {
-                self.gain = 0.0;
-                // Behind the dropped audio there may be only the first few frames of the
-                // new audio (whatever fitted when the flush came); start once enough is
-                // buffered, or it runs dry right away.
-                self.primed = false;
             }
             self.last_generation = Some(segment.generation);
             self.report(segment);
@@ -287,7 +291,10 @@ impl EngineRenderer {
     /// while audible. Returns whether a declick is now running.
     fn start_declick(&mut self, generation: u32, available: u32) -> bool {
         let cut_off = generation < self.shared.flush.load().lo;
-        if !cut_off || self.gain == 0.0 || !self.primed {
+        // A successor never played on this output cannot be the old
+        // waveform. Fading its head would duplicate it after a seek.
+        if !cut_off || self.last_generation != Some(generation) || self.gain == 0.0 || !self.primed
+        {
             return false;
         }
         self.declick = available.min(self.declick_frames);
@@ -302,6 +309,9 @@ impl EngineRenderer {
         {
             self.discard(remaining);
             self.current = None;
+            // A paused fade can reach silence before its frame budget runs
+            // out. The remaining fade belongs to the discarded segment.
+            self.declick = 0;
         }
         while let Ok(segment) = self.segments.peek().copied() {
             if self.shared.flush.load().allows(segment.generation) {
@@ -331,11 +341,9 @@ impl EngineRenderer {
             self.gain = 0.0;
         }
         if target == 0.0 && self.gain == 0.0 {
-            self.shared.silent.store(true, Ordering::Release);
             self.discard_flushed();
             return 0;
         }
-        self.shared.silent.store(false, Ordering::Release);
         if !self.primed {
             self.discard_flushed();
             if !self.try_prime() {
@@ -345,11 +353,6 @@ impl EngineRenderer {
 
         let mut written = 0;
         while written < frames && self.next_segment() {
-            // Crossing a full flush un-primes (see `next_segment`): wait until enough of
-            // the new audio is buffered rather than start on its first frames.
-            if !self.primed && !self.try_prime() {
-                break;
-            }
             let Some((segment, remaining)) = self.current else {
                 break;
             };
@@ -451,7 +454,6 @@ impl EngineRenderer {
                 }
             }
             if self.gain == 0.0 && target == 0.0 {
-                self.shared.silent.store(true, Ordering::Release);
                 break;
             }
         }
@@ -459,7 +461,6 @@ impl EngineRenderer {
             // Paused with nothing to fade out (start-up, underrun, end of queue): be
             // silent now, so the next content does not start with a fade-out blip.
             self.gain = 0.0;
-            self.shared.silent.store(true, Ordering::Release);
             self.discard_flushed();
         }
         written
@@ -501,21 +502,30 @@ impl EngineRenderer {
 
     /// Counts callbacks that arrive later than the previous buffer could cover.
     fn check_timing(&mut self, frames: usize) {
-        let now = self.shared.epoch.elapsed();
-        let period =
-            std::time::Duration::from_secs_f64(frames as f64 / f64::from(self.shared.sample_rate));
-        if let Some((last, last_period)) = self.last_callback {
+        if self.gain == 0.0 && self.shared.paused.load(Ordering::Acquire) {
+            self.last_callback = None;
+            return;
+        }
+        let generation = self
+            .shared
+            .callback_timing_generation
+            .load(Ordering::Acquire);
+        let now = Duration::from_nanos(self.shared.now_ns());
+        let period = Duration::from_secs_f64(frames as f64 / f64::from(self.shared.sample_rate));
+        if let Some((last_generation, last, last_period)) = self.last_callback
+            && last_generation == generation
+        {
             let gap = now.saturating_sub(last);
             self.shared
                 .max_callback_gap_us
                 .fetch_max(gap.as_micros() as u64, Ordering::Relaxed);
             // Backends may batch or jitter by a period; well past two periods the
             // device has most likely played silence.
-            if gap > last_period * 2 + std::time::Duration::from_millis(5) {
+            if gap > last_period * 2 + Duration::from_millis(5) {
                 self.shared.late_callbacks.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.last_callback = Some((now, period));
+        self.last_callback = Some((generation, now, period));
     }
 
     fn queue_is_empty(&self) -> bool {
@@ -635,6 +645,13 @@ impl Renderer for EngineRenderer {
                 self.primed = false;
             }
         }
+        let silent = paused && self.gain == 0.0;
+        if silent {
+            // The fade buffer may be the last callback until playback resumes.
+            self.last_callback = None;
+        }
+        // Native pause must see the final clock/queue updates for the fade buffer.
+        self.shared.silent.store(silent, Ordering::Release);
     }
 }
 
@@ -753,6 +770,45 @@ fn quantize_i32(sample: f32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handover_does_not_report_unprimed_start() {
+        let (mut samples, sample_rx) = rtrb::RingBuffer::new(1024);
+        let (mut segments, segment_rx) = rtrb::RingBuffer::new(16);
+        let (reports, mut report_rx) = rtrb::RingBuffer::new(16);
+        let shared = Arc::new(Shared::new(1, 44_100));
+        let mut renderer = EngineRenderer::new(sample_rx, segment_rx, reports, shared.clone());
+        let mut queue = |generation, frames| {
+            samples
+                .push_entire_slice(&vec![0.4; frames as usize])
+                .unwrap();
+            segments
+                .push(Segment {
+                    generation,
+                    entry: crate::EntryId(generation.into()),
+                    frames,
+                    source_start: 0,
+                    source_frames: frames,
+                    source_rate: 44100,
+                    flags: flags::TRACK_START,
+                    gain: 1.0,
+                })
+                .unwrap();
+        };
+        queue(1, 512);
+        let mut buf = [0.; 256];
+        renderer.render(SampleBufMut::F32(&mut buf), &RenderInfo::default());
+        report_rx.pop().unwrap();
+        shared.flush.flush_all(2);
+        queue(2, 32);
+        renderer.render(SampleBufMut::F32(&mut buf), &RenderInfo::default());
+        assert_eq!(shared.frames_played.load(Ordering::Acquire), 476);
+        assert!(report_rx.is_empty());
+        shared.end_of_stream.store(2, Ordering::Release);
+        renderer.render(SampleBufMut::F32(&mut buf), &RenderInfo::default());
+        assert_eq!(report_rx.pop().unwrap().segment.entry, crate::EntryId(2));
+        assert_eq!(shared.frames_played.load(Ordering::Acquire), 508);
+    }
 
     #[test]
     fn output_callbacks_advance_while_paused_or_starved() {

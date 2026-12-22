@@ -1,0 +1,14 @@
+{
+  "type": "metadata_status",
+  "status": {
+    "mode": "auto",
+    "revision": "artist-r55",
+    "state": "running",
+    "job": 1792500000019,
+    "stage": "theaudiodb",
+    "provider": "theaudiodb",
+    "updated_at_ms": null,
+    "retry_at_ms": null,
+    "error": null
+  }
+}

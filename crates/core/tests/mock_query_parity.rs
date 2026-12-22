@@ -7,12 +7,13 @@ use mpmp_core::contract::{Query, QueryResult};
 use mpmp_library::{ActionMeta, Library, normalize};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 fn library(dir: &Path, corpus: &Value, populated: bool) -> Library {
     const REBUILD_SEARCH_SUMMARIES: &str = r#"
-INSERT INTO albums SELECT album_key, COALESCE(MIN(album), ''), MIN(album_group_artist), MIN(year), COUNT(*), COUNT(DISTINCT COALESCE(disc_no, 1)), SUM(COALESCE(duration_ms, 0)), NULL, MIN(added_at), substr(album_key, instr(album_key, char(31)) + 1), substr(album_key, 1, instr(album_key, char(31)) - 1) FROM tracks WHERE available=1 GROUP BY album_key;
-        INSERT INTO artists SELECT group_artist_norm, MIN(album_group_artist), COUNT(DISTINCT album_key), COUNT(*) FROM tracks WHERE available=1 AND group_artist_norm<>'' GROUP BY group_artist_norm;
+INSERT INTO albums (album_key,title,artist,year,track_count,disc_count,duration_ms,art_track,added_at,title_norm,artist_norm) SELECT album_key, COALESCE(MIN(album), ''), MIN(album_group_artist), MIN(year), COUNT(*), COUNT(DISTINCT COALESCE(disc_no, 1)), SUM(COALESCE(duration_ms, 0)), MIN(CASE WHEN has_embedded_art THEN id END), MIN(added_at), substr(album_key, instr(album_key, char(31)) + 1), substr(album_key, 1, instr(album_key, char(31)) - 1) FROM tracks WHERE available=1 GROUP BY album_key;
+        INSERT INTO artists (artist_norm,name,album_count,track_count) SELECT group_artist_norm, MIN(album_group_artist), COUNT(DISTINCT album_key), COUNT(*) FROM tracks WHERE available=1 AND group_artist_norm<>'' GROUP BY group_artist_norm;
 "#;
 
     const INSERT_TRACK_TAGS: &str = r#"
@@ -35,6 +36,8 @@ VALUES (?1,?2,?3,?4)
     // platform output. All search keys are derived by the actual library function.
     let mut conn = Connection::open(path).unwrap();
     let tx = conn.transaction().unwrap();
+    let mut measured = Vec::new();
+    let mut failed = Vec::new();
     for row in corpus["tracks"].as_array().unwrap() {
         let mut t = corpus["defaults"].clone();
         t.as_object_mut()
@@ -55,9 +58,9 @@ VALUES (?1,?2,?3,?4)
              title, artist, album, album_artist, genre, year, disc_no, track_no,
              compilation, lossless, title_norm, artist_norm, album_norm,
              album_artist_norm, genre_norm, rel_path_norm, album_key,
-             album_group_artist, group_artist_norm, added_at, updated_at)
+             album_group_artist, group_artist_norm, added_at, updated_at, has_embedded_art)
              VALUES (?1,?2,?3,0,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
-                     ?16,?17,?18,?19,?20,?21,?22,?23,?24,0,0)",
+                     ?16,?17,?18,?19,?20,?21,?22,?23,?24,0,0,?25)",
             params![
                 t["id"].as_i64(),
                 root.0,
@@ -82,10 +85,38 @@ VALUES (?1,?2,?3,?4)
                 norm("path"),
                 key.as_str(),
                 group,
-                normalize(group.unwrap_or(""))
+                normalize(group.unwrap_or("")),
+                t["has_cover"] == true,
             ],
         )
         .unwrap();
+        let id = t["id"].as_i64().unwrap();
+        // The shared corpus uses single-artist credits.
+        if let Some(artist) = name("artist") {
+            let normalized = normalize(artist);
+            let person = format!("person:v1:{:x}", Sha256::digest(normalized.as_bytes()));
+            tx.execute(
+                "INSERT OR IGNORE INTO person_artists(key,name_norm) VALUES (?1,?2)",
+                params![person, normalized],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO track_artists(track_id,artist_key,ordinal,name) VALUES (?1,?2,0,?3)",
+                params![id, person, artist],
+            )
+            .unwrap();
+        }
+        if t["gain_data"] == "tags" {
+            tx.execute(
+                "UPDATE tracks SET rg_track_gain=-3, rg_album_gain=-4 WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+        } else if t["gain_data"] == "measured" {
+            measured.push(mpmp_library::TrackId(id));
+        } else if t["gain_data"] == "failed" {
+            failed.push(mpmp_library::TrackId(id));
+        }
         for (key, values) in t["tags"].as_object().unwrap() {
             for value in values.as_array().unwrap() {
                 let value = value.as_str().unwrap();
@@ -104,6 +135,30 @@ VALUES (?1,?2,?3,?4)
     tx.execute_batch(REBUILD_SEARCH_SUMMARIES).unwrap();
 
     tx.commit().unwrap();
+    for track in failed {
+        let version = library.loudness_source(track).unwrap().unwrap().version;
+        assert!(
+            library
+                .store_loudness_failure(track, version, "decode_error".into())
+                .unwrap()
+        );
+    }
+    let mut statistics = b"R128\x01".to_vec();
+    statistics.resize(8005, 0);
+    for track in measured {
+        let version = library.loudness_source(track).unwrap().unwrap().version;
+        library
+            .store_automatic_loudness(vec![mpmp_library::LoudnessUpdate {
+                analysis_incomplete: false,
+                statistics: Some(statistics.clone()),
+                track,
+                version,
+                integrated_lufs: None,
+                sample_peak: 0.0,
+            }])
+            .unwrap();
+    }
+
     library
 }
 
@@ -144,6 +199,11 @@ fn sdk_mock_query_corpus_matches_core_catalog() {
                 "next_offset":next_offset}
                 )
             }
+            QueryResult::TrackRows { tracks } => {
+                json!({"gain_data": tracks.iter().map(|t| t.gain_data).collect::<Vec<_>>()})
+            }
+            QueryResult::ArtistCover { album, track } => json!({"album":album, "track":track}),
+            QueryResult::LoudnessNeeded { needed } => json!({"needed": needed}),
             QueryResult::Album { album } => {
                 json!({
                 "ids":album.tracks.iter().map(|t|t.id.0).collect::<Vec<_>>(),

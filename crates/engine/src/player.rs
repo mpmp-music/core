@@ -4,11 +4,14 @@
 //! [`Engine::set_next`]. Queues and shuffle live in core; core sets the next track again
 //! after every [`EngineEvent::TrackStarted`].
 
+mod diagnostics;
+mod transport;
 mod worker;
+pub use transport::OutputTransportIssue;
 use worker::{Command, Diagnostics, Next, Session, SessionNotifications, Worker};
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,7 +25,7 @@ use crate::decode::{Decoder, Seek, SourceFormat};
 use crate::dsp::channel_map_alters;
 use crate::output::{
     DeviceId, OutputBackend, OutputEventSink, OutputFacts, OutputStream, ShareMode, StreamFormat,
-    StreamRequest,
+    StreamLatency, StreamRequest,
 };
 use crate::pipeline::{Pipeline, TrackStart};
 use crate::render::{EngineRenderer, Shared};
@@ -37,8 +40,6 @@ const REPORT_SLOTS: usize = 4096;
 const RUNNING: u32 = 0;
 
 const STOPPED: u32 = 1;
-
-const FROZEN: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -74,6 +75,8 @@ pub struct TrackRef {
     /// volume. Exactly 1.0 leaves the samples untouched. Change it later with
     /// [`Engine::set_gain`].
     pub gain: f32,
+    /// Optional per-instance handoff for raw PCM loudness measurement.
+    pub loudness_tap: Option<crate::LoudnessTapRequest>,
 }
 
 impl TrackRef {
@@ -83,6 +86,7 @@ impl TrackRef {
             uri,
             range: None,
             gain: 1.0,
+            loudness_tap: None,
         }
     }
 
@@ -114,6 +118,101 @@ pub enum EngineEvent {
     EndOfQueue { entry: EntryId },
 }
 
+/// A queue owner's commands and the renderer's drain epochs share one sequence.
+/// Zero is reserved for a stream without a play request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestId(pub u64);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueueEvent {
+    TrackStarted {
+        entry: EntryId,
+        signal_path: SignalPath,
+    },
+    NextAlreadyStarted {
+        request: RequestId,
+        entry: EntryId,
+    },
+    TrackFailed {
+        entry: EntryId,
+        reason: String,
+        kind: crate::FailureKind,
+        has_audio: bool,
+    },
+    NoAudio {
+        entry: EntryId,
+    },
+    EndOfQueue {
+        request: RequestId,
+    },
+}
+
+/// An output has one owner. Standalone clients keep the entry-based API.
+#[derive(Clone)]
+enum EventSink {
+    Player(Sender<EngineEvent>),
+    Queue(Sender<QueueEvent>),
+}
+
+impl EventSink {
+    fn started(&self, entry: EntryId, signal_path: SignalPath) {
+        match self {
+            Self::Player(tx) => {
+                let _ = tx.send(EngineEvent::TrackStarted { entry, signal_path });
+            }
+            Self::Queue(tx) => {
+                let _ = tx.send(QueueEvent::TrackStarted { entry, signal_path });
+            }
+        }
+    }
+
+    fn refused(&self, request: RequestId, entry: EntryId) {
+        match self {
+            Self::Player(tx) => {
+                let _ = tx.send(EngineEvent::NextAlreadyStarted { entry });
+            }
+            Self::Queue(tx) => {
+                let _ = tx.send(QueueEvent::NextAlreadyStarted { request, entry });
+            }
+        }
+    }
+
+    fn failed(&self, entry: EntryId, reason: Option<EngineError>, has_audio: bool) {
+        match self {
+            Self::Player(tx) => {
+                let _ = tx.send(EngineEvent::TrackFailed {
+                    entry,
+                    reason: reason.map_or_else(|| "no playable audio".into(), |e| e.to_string()),
+                });
+            }
+            Self::Queue(tx) => {
+                let _ = tx.send(match reason {
+                    Some(reason) => QueueEvent::TrackFailed {
+                        entry,
+                        kind: reason.kind(),
+                        reason: reason.to_string(),
+                        has_audio,
+                    },
+                    None => QueueEvent::NoAudio { entry },
+                });
+            }
+        }
+    }
+
+    fn ended(&self, request: RequestId, terminal: Option<EntryId>) {
+        match self {
+            Self::Player(tx) => {
+                if let Some(entry) = terminal {
+                    let _ = tx.send(EngineEvent::EndOfQueue { entry });
+                }
+            }
+            Self::Queue(tx) => {
+                let _ = tx.send(QueueEvent::EndOfQueue { request });
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferStatus {
     /// Frames in the ring, including flushed ones not yet discarded.
@@ -131,12 +230,12 @@ pub struct BufferStatus {
 
 /// A closed stream's final rendered boundary, shared by recovery and history.
 #[derive(Debug)]
-pub struct FrozenOutput {
+pub struct FrozenOutput<E = EngineEvent> {
     pub position: Option<Position>,
     pub rendered_frames: u64,
     /// The latest seek target if its generation has not rendered any content.
     pub pending_seek: Option<(EntryId, u64)>,
-    pub events: Vec<EngineEvent>,
+    pub events: Vec<E>,
 }
 
 /// Optional owner-supplied access barrier, acquired before resolving any media URI.
@@ -158,6 +257,9 @@ pub struct Engine {
     file_access: Option<Arc<FileAccess>>,
     config: EngineConfig,
     events: (Sender<EngineEvent>, Receiver<EngineEvent>),
+    queue: Option<(Sender<QueueEvent>, Receiver<QueueEvent>)>,
+    drain_epoch: AtomicU64,
+    successor_request: AtomicU64,
     output_events: (Sender<()>, Receiver<()>),
     output_sink: Option<OutputEventSink>,
     device_sink: OutputEventSink,
@@ -191,6 +293,9 @@ impl Engine {
             file_access: None,
             config,
             events: crossbeam_channel::unbounded(),
+            queue: None,
+            drain_epoch: AtomicU64::new(0),
+            successor_request: AtomicU64::new(0),
             output_events,
             output_sink: None,
             device_sink: output_sink,
@@ -211,6 +316,41 @@ impl Engine {
 
     pub fn events(&self) -> Receiver<EngineEvent> {
         self.events.1.clone()
+    }
+
+    /// Select request-aware delivery before opening the first stream.
+    pub fn queue_events(&mut self) -> Receiver<QueueEvent> {
+        self.queue
+            .get_or_insert_with(crossbeam_channel::unbounded)
+            .1
+            .clone()
+    }
+
+    fn event_sink(&self) -> EventSink {
+        match &self.queue {
+            Some((tx, _)) => EventSink::Queue(tx.clone()),
+            None => EventSink::Player(self.events.0.clone()),
+        }
+    }
+
+    fn begin_epoch(&self) -> RequestId {
+        RequestId(self.drain_epoch.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    // Play replaces the entire plan. SetNext replaces just its successor.
+    // Seek invalidates an old drain but leaves an outstanding refusal live.
+    fn issue(&self) -> RequestId {
+        let request = self.begin_epoch();
+        self.successor_request.store(request.0, Ordering::Relaxed);
+        request
+    }
+
+    pub fn latest_request(&self) -> RequestId {
+        RequestId(self.successor_request.load(Ordering::Relaxed))
+    }
+
+    pub fn drain_epoch(&self) -> RequestId {
+        RequestId(self.drain_epoch.load(Ordering::Relaxed))
     }
 
     /// Device events, for core to act on.
@@ -411,10 +551,12 @@ impl Engine {
         let session = self.session.as_ref().expect("prepared output");
         lock(&session.timeline).register(track.entry);
         self.send(Command::Play {
+            request: self.issue(),
             track,
             decoder,
             frame,
         });
+        self.reset_callback_watch();
         path
     }
 
@@ -436,10 +578,12 @@ impl Engine {
             ShareMode::Shared,
         );
         self.send(Command::Play {
+            request: self.issue(),
             track,
             decoder: Box::new(decoder),
             frame,
         });
+        self.reset_callback_watch();
         Ok(path)
     }
 
@@ -471,10 +615,7 @@ impl Engine {
         for report in timeline.take_due_starts(index) {
             let entry = report.segment.entry;
             if let Some(signal_path) = notifications.paths.remove(&entry) {
-                let _ = self
-                    .events
-                    .0
-                    .send(EngineEvent::TrackStarted { entry, signal_path });
+                self.event_sink().started(entry, signal_path);
             }
         }
     }
@@ -487,21 +628,86 @@ impl Engine {
             return Ok(true);
         };
         let (reply, result) = crossbeam_channel::bounded(1);
+        let request = self.begin_epoch();
         session
             .commands
-            .send(Command::TruncateAfter { track, reply })
+            .send(Command::TruncateAfter {
+                request,
+                track,
+                reply,
+            })
             .map_err(|_| {
                 EngineError::Decode("decode worker stopped before boundary confirmation".into())
             })?;
-        result
+        let accepted = result
             .recv()
             .map_err(|_| EngineError::Decode("boundary confirmation disconnected".into()))?
-            .map_err(EngineError::Decode)
+            .map_err(EngineError::Decode)?;
+        if accepted {
+            self.successor_request.store(request.0, Ordering::Relaxed);
+        }
+        Ok(accepted)
+    }
+
+    /// Drive the same clock used by render, position, pause and observation.
+    #[cfg(feature = "test-support")]
+    pub fn set_test_time(&self, now: Duration) {
+        if let Some(session) = &self.session {
+            session
+                .shared
+                .test_now_ns
+                .store(now.as_nanos() as u64, Ordering::Release);
+        }
+    }
+
+    /// Raw renderer starts on this output since the last applied seek.
+    /// Includes device-queued audio whose notification is still pending.
+    #[cfg(feature = "test-support")]
+    pub fn submitted_starts(&self) -> Vec<EntryId> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        let mut timeline = lock(&session.timeline);
+        timeline.sync();
+        timeline.submitted.clone()
+    }
+
+    /// Input already fed to the continuous resampler at the track boundary.
+    #[cfg(feature = "test-support")]
+    pub fn input_offset(&self, entry: EntryId) -> Option<u64> {
+        lock(&self.session.as_ref()?.timeline)
+            .input_offsets
+            .get(&entry)
+            .copied()
+    }
+
+    /// Complete opens and decode up to worker park. Without a manual clock
+    /// the last driven callback is also treated as fully heard.
+    #[cfg(feature = "test-support")]
+    pub fn settle_decoder(&self) {
+        if self.session.is_none() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.send(Command::Settle(tx));
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("decoder did not settle");
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_prefetch_spawn(&self) {
+        self.send(Command::FailSpawn);
     }
 
     /// Sets the track to follow the one being heard, or clears it (partial flush).
     pub fn set_next(&self, track: Option<TrackRef>) {
-        self.send(Command::SetNext(track));
+        self.send(Command::SetNext(self.issue(), None, track));
+    }
+
+    /// The queue owner computed this choice relative to a specific play.
+    /// A delayed edit cannot install A's choice as B's successor.
+    pub fn set_next_after(&self, after: EntryId, track: Option<TrackRef>) {
+        self.send(Command::SetNext(self.issue(), Some(after), track));
     }
 
     /// Seeks `entry`, which should be the track being heard, to a source frame.
@@ -509,6 +715,7 @@ impl Engine {
         if let Some(session) = &self.session {
             let token = lock(&session.timeline).request_seek(entry, frame);
             self.send(Command::Seek {
+                request: self.begin_epoch(),
                 entry,
                 frame,
                 token,
@@ -516,7 +723,7 @@ impl Engine {
         }
     }
 
-    /// Fades out and keeps the stream running, emitting silence.
+    /// Fade out. The owner polls native transport for backends that can suspend callbacks.
     pub fn pause(&mut self) {
         self.set_paused(true);
     }
@@ -536,7 +743,21 @@ impl Engine {
             }
             session.shared.paused.store(paused, Ordering::Release);
         }
+        if paused != self.paused {
+            if paused {
+                self.send(Command::CheckpointLoudness);
+            }
+            self.reset_callback_watch();
+            if let Some(transport) = self.session.as_mut().and_then(|s| s.transport.as_mut()) {
+                transport.pause_deadline = None;
+            }
+        }
         self.paused = paused;
+    }
+
+    /// Retires the current tap when the host turns automatic loudness measurement off.
+    pub fn stop_loudness_tap(&self) {
+        self.send(Command::StopLoudness);
     }
 
     /// Sets the master volume as a linear multiplier (core maps the slider to it). Takes
@@ -576,7 +797,7 @@ impl Engine {
     /// Stops playback and closes the output stream. What was heard stays readable
     /// through [`heard`](Self::heard).
     pub fn stop(&mut self) {
-        self.close_session(false);
+        self.close_session::<EngineEvent>(None, true);
     }
 
     /// Stops playback and waits for prefetch opens from all sessions to release their
@@ -593,39 +814,48 @@ impl Engine {
     /// returned position. Recovery uses rendered frames, exactly like heard history;
     /// device-queued latency is committed once rather than replayed after rebuilding.
     pub fn freeze_output(&mut self) -> FrozenOutput {
-        let mut frozen = self.close_session(true);
-        frozen.events = self.events.1.try_iter().collect();
-        frozen
+        self.close_session(Some(self.events()), true).0
     }
 
     /// Revoke output/session authority immediately. The owner must retire the returned
     /// decode thread off its control loop; its decoder keeps its file lease until exit.
     /// Rotate the event channel so late events cannot authorize a subsequent session.
     pub fn freeze_output_detached(&mut self) -> (FrozenOutput, Option<JoinHandle<()>>) {
-        let active = self.session.is_some();
-        let (mut frozen, thread) = self.close_session_inner(true, false);
-        if !active {
-            frozen.events = self.events.1.try_iter().collect();
-        }
+        let result = self.close_session(Some(self.events()), false);
         self.events = crossbeam_channel::unbounded();
-        (frozen, thread)
+        result
     }
 
-    fn close_session(&mut self, freeze: bool) -> FrozenOutput {
-        self.close_session_inner(freeze, true).0
+    pub fn freeze_queue(&mut self) -> FrozenOutput<QueueEvent> {
+        let events = self.queue_events();
+        self.close_session(Some(events), true).0
     }
-    fn close_session_inner(
+
+    pub fn freeze_queue_detached(&mut self) -> (FrozenOutput<QueueEvent>, Option<JoinHandle<()>>) {
+        let events = self.queue_events();
+        let result = self.close_session(Some(events), false);
+        self.queue = None;
+        result
+    }
+
+    fn close_session<E>(
         &mut self,
-        freeze: bool,
+        events: Option<Receiver<E>>,
         join: bool,
-    ) -> (FrozenOutput, Option<JoinHandle<()>>) {
+    ) -> (FrozenOutput<E>, Option<JoinHandle<()>>) {
+        let freeze = events.is_some();
+        let drain = || {
+            events
+                .as_ref()
+                .map_or_else(Vec::new, |rx| rx.try_iter().collect())
+        };
         let Some(mut session) = self.session.take() else {
             return (
                 FrozenOutput {
                     position: None,
                     rendered_frames: 0,
                     pending_seek: None,
-                    events: Vec::new(),
+                    events: drain(),
                 },
                 None,
             );
@@ -634,12 +864,13 @@ impl Engine {
         session.shared.closing.store(true, Ordering::Release);
         session.shared.paused.store(true, Ordering::Release);
         drop(session.stream.take());
+        if session.transport.is_some() {
+            tracing::info!(generation = self.output_generation, "output stream closed");
+        }
         if let Some(sink) = &self.output_sink {
             sink.retire();
         }
-        session
-            .stop
-            .store(if freeze { FROZEN } else { STOPPED }, Ordering::Release);
+        session.stop.store(STOPPED, Ordering::Release);
         let mut retired = session.thread.take();
         if join && let Some(thread) = retired.take() {
             let _ = thread.join();
@@ -650,14 +881,22 @@ impl Engine {
         let mut notifications = lock(&session.notifications);
         let mut timeline = lock(&session.timeline);
         timeline.sync();
-        let mut events = Vec::new();
-        if !join {
-            events.extend(self.events.1.try_iter());
+        let pending_seek = timeline.pending_seek_at(played);
+        if freeze {
             for report in timeline.take_due_starts(played) {
                 let entry = report.segment.entry;
                 if let Some(signal_path) = notifications.paths.remove(&entry) {
-                    events.push(EngineEvent::TrackStarted { entry, signal_path });
+                    self.event_sink().started(entry, signal_path);
                 }
+            }
+            // A seek defers the target's first start to its new PCM. At
+            // freeze that PCM may never arrive (e.g. a failed tail). Commit
+            // the target's rendered audio, never a cancelled successor.
+            if let Some((entry, _)) = pending_seek
+                && timeline.heard(entry, played).is_some_and(|h| h.frames > 0)
+                && let Some(path) = notifications.paths.remove(&entry)
+            {
+                self.event_sink().started(entry, path);
             }
             let epoch = session.shared.end_of_stream.load(Ordering::Acquire);
             if epoch != 0
@@ -666,13 +905,12 @@ impl Engine {
                 && notifications.end_reported != epoch
             {
                 notifications.end_reported = epoch;
-                if let Some(entry) = notifications.end_entry {
-                    events.push(EngineEvent::EndOfQueue { entry });
-                }
+                self.event_sink()
+                    .ended(RequestId(epoch), notifications.end_entry);
             }
         }
+        let events = drain();
         let position = timeline.position_at(played);
-        let pending_seek = timeline.pending_seek_at(played);
         let log = timeline.finish(played);
         self.heard_history.merge(&log);
         (
@@ -756,6 +994,10 @@ impl Engine {
         Some(self.session.as_ref()?.stream.as_ref()?.format())
     }
 
+    pub fn output_latency(&self) -> Option<StreamLatency> {
+        self.session.as_ref()?.stream.as_ref()?.latency()
+    }
+
     pub fn buffer_status(&self) -> Option<BufferStatus> {
         let shared = &self.session.as_ref()?.shared;
         let written = shared.frames_written.load(Ordering::Acquire);
@@ -813,15 +1055,22 @@ impl Engine {
         let renderer =
             EngineRenderer::new(samples_rx, segments_rx, reports_tx, Arc::clone(&shared));
 
+        let managed = self.backend.controls_stream_transport();
+        let start_paused = managed && paused;
+        let generation = sink.generation();
         let stream = self.backend.open(
             StreamRequest {
                 device: self.config.device.clone(),
                 format,
                 share_mode: ShareMode::Shared,
+                start_paused,
                 events: sink,
             },
             Box::new(renderer),
         )?;
+        if managed {
+            tracing::info!(generation, start_paused, "output stream opened");
+        }
         let output = stream.format();
         let timeline = Arc::new(Mutex::new(Timeline::new(
             output.sample_rate,
@@ -844,25 +1093,28 @@ impl Engine {
             samples: samples_tx,
             segments: segments_tx,
             timeline: Arc::clone(&timeline),
-            events: self.events.0.clone(),
+            events: self.event_sink(),
             pipeline: Pipeline::new(output.sample_rate, channels),
             output,
             share_mode: ShareMode::Shared,
             current: None,
             next: Next::None,
-            previous: None,
-            replaceable: None,
+            seek_target: None,
+            successor: None,
             generation: 0,
-            open_token: 0,
             notifications: Arc::clone(&notifications),
             gains: HashMap::new(),
             finishing: false,
-            epoch: 1,
+            epoch: 0,
 
             decoded: Vec::new(),
             poll: (self.config.buffer / 8)
                 .clamp(Duration::from_millis(2), Duration::from_millis(10)),
             diag: Diagnostics::new(),
+            #[cfg(feature = "test-support")]
+            barrier: None,
+            #[cfg(feature = "test-support")]
+            fail_spawn: false,
         };
         let thread = thread::Builder::new()
             .name("decode".into())
@@ -877,6 +1129,7 @@ impl Engine {
             timeline,
             thread: Some(thread),
             stream: Some(stream),
+            transport: managed.then(|| transport::NativeTransport::new(!start_paused)),
         })
     }
 }

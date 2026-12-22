@@ -192,10 +192,10 @@ impl Library {
 
     /// Captures exact trash IDs and display data from one read snapshot.
     pub fn describe_purge(&self, ids: Option<&[PlaylistId]>) -> Result<crate::PurgeGuard> {
-        let counts = self.inner.smart_counts.at_current_version();
+        let stats = self.inner.playlist_stats.at_current_version();
         self.inner.pool.read(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let guard = playlist::purge_selection(&tx, &counts, ids)?;
+            let guard = playlist::purge_selection(&tx, &stats, ids)?;
             tx.commit()?;
             Ok(guard)
         })
@@ -211,23 +211,23 @@ impl Library {
         let inner = Arc::clone(&self.inner);
         let origin = meta.owned();
         self.inner.writer.run(move |conn| {
-            let counts = inner.smart_counts.at_current_version();
-            playlist::purge_guarded(conn, &guard, &counts, origin.meta(), now_ms())
+            let stats = inner.playlist_stats.at_current_version();
+            playlist::purge_guarded(conn, &guard, &stats, origin.meta(), now_ms())
         })
     }
 
     /// Playlists by name (folded like search), or with `deleted` the trash, most recently
     /// deleted first: `(page, total)`.
     ///
-    /// Smart playlists' counts are cached until the playlist or the library's tracks,
-    /// statistics or user data change; for queries relative to the current time
-    /// (`days_ago`) at most a minute, so a listed count may be that old (a page from
-    /// [`Library::playlist_page`] or [`Library::playlist_items`] always counts afresh).
+    /// Track counts, durations and cover tracks are cached until the playlist or library
+    /// data changes. Queries relative to the current time (`days_ago`) are cached for at
+    /// most a minute. A page from [`Library::playlist_page`] or [`Library::playlist_items`]
+    /// pins relative queries to its read time.
     pub fn playlists(&self, deleted: bool, page: Page) -> Result<(Vec<PlaylistSummary>, u64)> {
-        let counts = self.inner.smart_counts.at_current_version();
+        let stats = self.inner.playlist_stats.at_current_version();
         self.inner.pool.read(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let result = playlist::summaries(&tx, &counts, deleted, page)?;
+            let result = playlist::summaries(&tx, &stats, deleted, page)?;
             tx.commit()?;
             Ok(result)
         })
@@ -235,10 +235,10 @@ impl Library {
 
     /// One playlist (also in the trash); `None` if unknown or purged.
     pub fn playlist(&self, id: PlaylistId) -> Result<Option<PlaylistSummary>> {
-        let counts = self.inner.smart_counts.at_current_version();
+        let stats = self.inner.playlist_stats.at_current_version();
         self.inner.pool.read(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let result = playlist::summary(&tx, &counts, id)?;
+            let result = playlist::summary(&tx, &stats, id)?;
             tx.commit()?;
             Ok(result)
         })
@@ -246,8 +246,8 @@ impl Library {
 
     /// [`Library::playlist`] and a page of [`Library::playlist_items`] from one snapshot:
     /// `(summary, entries)`; the page's total is `summary.track_count` and its revision
-    /// `summary.revision`. A smart playlist's query runs once (for the page) when its count
-    /// is cached. `None` if the playlist is unknown or purged. A smart playlist whose stored
+    /// `summary.revision`. A smart playlist's query runs once (for the page) when its summary
+    /// data is cached. `None` if the playlist is unknown or purged. A smart playlist whose stored
     /// query is invalid lists no entries (its summary's `query_error` says why).
     pub fn playlist_page(
         &self,
@@ -255,10 +255,10 @@ impl Library {
         page: Page,
         tags: &[String],
     ) -> Result<Option<(PlaylistSummary, Vec<PlaylistEntry>)>> {
-        let counts = self.inner.smart_counts.at_current_version();
+        let stats = self.inner.playlist_stats.at_current_version();
         self.inner.pool.read(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let result = playlist::summary_and_items(&tx, &counts, id, page, tags)?;
+            let result = playlist::summary_and_items(&tx, &stats, id, page, tags)?;
             tx.commit()?;
             Ok(result)
         })
@@ -275,10 +275,10 @@ impl Library {
         page: Page,
         tags: &[String],
     ) -> Result<(u64, Vec<PlaylistEntry>, u64)> {
-        let counts = self.inner.smart_counts.at_current_version();
+        let stats = self.inner.playlist_stats.at_current_version();
         self.inner.pool.read(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let result = playlist::items(&tx, &counts, id, page, tags)?;
+            let result = playlist::items(&tx, &stats, id, page, tags)?;
             tx.commit()?;
             Ok(result)
         })

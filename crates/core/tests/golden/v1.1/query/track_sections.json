@@ -1,0 +1,8 @@
+{
+  "type": "library.sections",
+  "list": "tracks",
+  "sort": "artist_desc",
+  "filter": {
+    "type": "all"
+  }
+}

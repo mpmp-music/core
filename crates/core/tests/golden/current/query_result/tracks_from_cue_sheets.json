@@ -41,6 +41,7 @@
       "skip_count": 0,
       "last_played_at_ms": null,
       "first_played_at_ms": null,
+      "gain_data": "none",
       "cue": {
         "sheet": "Kellan Jorven/The Nölm Compass/Live.cue",
         "number": 1,
@@ -88,6 +89,7 @@
       "skip_count": 0,
       "last_played_at_ms": null,
       "first_played_at_ms": null,
+      "gain_data": "none",
       "cue": {
         "sheet": "Kellan Jorven/The Nölm Compass/Live.cue",
         "number": 2,

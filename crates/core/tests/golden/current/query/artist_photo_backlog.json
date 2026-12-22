@@ -1,0 +1,5 @@
+{
+  "type": "artist_photo_backlog",
+  "limit": 10,
+  "view": "person"
+}

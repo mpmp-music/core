@@ -29,6 +29,78 @@ fn assert_pair_available(lib: &crate::Library) {
     assert_eq!(rows.files.len(), 2);
     assert!(rows.files.values().all(|row| row.available));
 }
+
+fn restore_directory_mtime(path: &Path, mtime: std::time::SystemTime) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path).unwrap().set_modified(mtime).unwrap();
+    assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), mtime);
+}
+
+#[test]
+fn rescan_finds_directory_changes_with_unchanged_parent_mtimes() {
+    use std::fs;
+
+    let (f, source, _) = indexed_pair();
+    let root = source.parent().unwrap();
+    let existing = root.join("later");
+    let root_mtime = fs::metadata(root).unwrap().modified().unwrap();
+    let existing_mtime = fs::metadata(&existing).unwrap().modified().unwrap();
+    let rows = || {
+        f.lib
+            .inner()
+            .pool
+            .read(|conn| reads::root_files(conn, f.root))
+            .unwrap()
+    };
+
+    let album = root.join("new-album");
+    fs::create_dir(&album).unwrap();
+    fs::copy(&source, album.join("song.flac")).unwrap();
+    restore_directory_mtime(root, root_mtime);
+    let report = scan(&f.lib);
+    assert_eq!((report.added, report.errors), (1, 0), "{report:?}");
+    assert!(rows().files["new-album/song.flac"].available);
+
+    let nested = existing.join("disc/bonus");
+    fs::create_dir_all(&nested).unwrap();
+    fs::copy(&source, nested.join("bonus.flac")).unwrap();
+    restore_directory_mtime(&existing, existing_mtime);
+    assert_eq!(fs::metadata(root).unwrap().modified().unwrap(), root_mtime);
+    let report = scan(&f.lib);
+    assert_eq!((report.added, report.errors), (1, 0), "{report:?}");
+    assert!(rows().files["later/disc/bonus/bonus.flac"].available);
+
+    let renamed = root.join("renamed-album");
+    fs::rename(&album, &renamed).unwrap();
+    restore_directory_mtime(root, root_mtime);
+    let report = scan(&f.lib);
+    assert_eq!((report.scanned, report.errors), (4, 0), "{report:?}");
+    let after_rename = rows();
+    assert!(after_rename.files["renamed-album/song.flac"].available);
+    assert!(
+        after_rename
+            .files
+            .get("new-album/song.flac")
+            .is_none_or(|row| !row.available)
+    );
+
+    fs::remove_dir_all(&renamed).unwrap();
+    restore_directory_mtime(root, root_mtime);
+    let report = scan(&f.lib);
+    assert_eq!((report.removed, report.errors), (1, 0), "{report:?}");
+    let after_removal = rows();
+    assert!(!after_removal.files["renamed-album/song.flac"].available);
+    assert!(after_removal.files["later/disc/bonus/bonus.flac"].available);
+}
+
 #[test]
 fn partial_enumeration_after_disconnect_preserves_unknown_subtree() {
     let (f, _, unknown) = indexed_pair();

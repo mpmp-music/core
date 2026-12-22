@@ -14,6 +14,11 @@ pub(super) struct Instance {
     /// Selected silently; it is not a history play until content is heard.
     pub(super) deferred_start: bool,
     pub(super) ended: Option<EndReason>,
+    /// The decoder failed with PCM outstanding. Settle history at the rendered
+    /// boundary, and never reopen this instance for output recovery.
+    pub(super) failed_tail: bool,
+    /// Attempts left including this play. A failed tail must not reset it.
+    pub(super) failure_budget: usize,
 }
 
 pub(super) struct Playing {
@@ -127,7 +132,6 @@ impl Actor {
     ) -> Result<(), ContractError> {
         let open = transport == PlayState::Playing || self.output.output_at.is_none();
         let fresh = open && transport == PlayState::Paused;
-        let deferred_start = transport == PlayState::Paused;
         let accepted = std::mem::replace(&mut self.playback.queue, staged);
         let mut candidate = Some(entry);
         let mut failures = Vec::new();
@@ -172,13 +176,10 @@ impl Actor {
         }
         let mut staged = std::mem::replace(&mut self.playback.queue, accepted);
         if let Some(error) = output_error {
-            // Media failures remain facts even if a later candidate cannot open its
-            // output. Publish them with their staged context without accepting it.
-            let accepted = std::mem::replace(&mut self.playback.queue, staged);
+            // Report failed candidates without accepting the staged queue.
             for (entry, error) in failures {
-                self.record_navigation_failure(entry, error, origin, deferred_start);
+                self.report_navigation_failure(entry, error);
             }
-            self.playback.queue = accepted;
             return Err(error);
         }
         let Some((entry, (id, prepared))) = selected else {
@@ -187,23 +188,24 @@ impl Actor {
             // remain transactional and preserve the accepted instance and boundary.
             self.limits.stop_after_current = None;
             self.remember_pause_anchor();
-            let frozen = self.engine.freeze_output();
+            let frozen = self.engine.freeze_queue();
             self.reduce_frozen_inner(frozen, self.playback.state, false);
             self.finish_playing(EndReason::Skipped, origin);
             self.playback.queue = staged;
             for (entry, error) in failures {
-                self.record_navigation_failure(entry, error, origin, deferred_start);
+                self.report_navigation_failure(entry, error);
             }
             self.stop_engine();
             return Ok(());
         };
         staged.set_current(Some(entry));
-        let selected = self.playback.instances[&id].clone();
+        let mut selected = self.playback.instances[&id].clone();
+        selected.failure_budget -= failures.len();
         // From here navigation is committed: no fallible opens or catalog calls remain.
         self.limits.stop_after_current = None;
         if fresh {
             self.remember_pause_anchor();
-            let frozen = self.engine.freeze_output();
+            let frozen = self.engine.freeze_queue();
             self.reduce_frozen_inner(frozen, self.playback.state, false);
         } else {
             // Settle already-published facts against the old instance. Instance-scoped
@@ -215,12 +217,12 @@ impl Actor {
         self.finish_playing(EndReason::Skipped, origin);
         self.playback.queue = staged;
         for (entry, error) in failures {
-            self.record_navigation_failure(entry, error, origin, deferred_start);
+            self.report_navigation_failure(entry, error);
         }
         self.playback.instances.insert(id, selected);
         self.playback.instances.get_mut(&id).unwrap().deferred_start =
             transport == PlayState::Paused;
-        self.playback.playing = Some(Playing::new(id));
+        self.select_play(id);
         self.playback.pending_next = None;
         self.playback.failed_next.clear();
         self.output.output_policy.cancel();
@@ -276,7 +278,7 @@ impl Actor {
         // Commit any real old-track tail before retiring its instances. No prefetched
         // or late start from that session may take over the newly selected entry.
         self.remember_pause_anchor();
-        let frozen = self.engine.freeze_output();
+        let frozen = self.engine.freeze_queue();
         self.reduce_frozen_inner(frozen, PlayState::Paused, false);
         self.finish_playing(EndReason::Skipped, origin);
         self.playback.instances.clear();
@@ -328,11 +330,21 @@ impl Actor {
         while let Some(entry) = candidate {
             let result = self.prepare_entry(entry, position, open, deferred_start);
             let error = match result {
-                Ok(()) => return failures,
+                Ok(()) => {
+                    // Carry the same budget through an asynchronous preroll.
+                    if let Some(p) = &mut self.playback.playing {
+                        self.playback
+                            .instances
+                            .get_mut(&p.instance)
+                            .unwrap()
+                            .failure_budget = budget - failures;
+                    }
+                    return failures;
+                }
                 Err(err) => err,
             };
             failures += 1;
-            self.record_navigation_failure(entry, error, origin, deferred_start);
+            self.report_navigation_failure(entry, error);
             if failures >= budget {
                 break;
             }
@@ -354,23 +366,7 @@ impl Actor {
     }
 
     /// Both navigation paths publish identical media failure facts at commit.
-    fn record_navigation_failure(
-        &mut self,
-        entry: EntryId,
-        error: ContractError,
-        origin: &Origin,
-        deferred_start: bool,
-    ) {
-        if !deferred_start && let Some(track) = self.playback.queue.entry(entry).map(|e| e.track) {
-            self.record(PlayRecord {
-                track,
-                context: self.playback.queue.context().cloned(),
-                started_at_ms: unix_ms(),
-                played_ms: 0,
-                ended: EndReason::Failed,
-                origin: Some(origin.clone()),
-            });
-        }
+    fn report_navigation_failure(&mut self, entry: EntryId, error: ContractError) {
         tracing::warn!("cannot play queue entry {}: {error}", entry.0);
         self.emit(Event::TrackFailed {
             entry,
@@ -429,6 +425,12 @@ impl Actor {
         let mut track_ref = TrackRef::new(mpmp_engine::EntryId(instance), uri)
             .with_gain(gain.map_or(1.0, TrackGain::linear));
         track_ref.range = range;
+        track_ref.loudness_tap = self.workers.loudness.tap(
+            self.catalog.as_ref(),
+            track_id,
+            track_ref.uri.clone(),
+            range,
+        );
         self.playback.instances.insert(
             instance,
             Instance {
@@ -439,6 +441,8 @@ impl Actor {
                 start_announced: false,
                 deferred_start: false,
                 ended: None,
+                failed_tail: false,
+                failure_budget: MAX_CONSECUTIVE_FAILURES,
             },
         );
         Ok((instance, track_ref))
@@ -494,7 +498,12 @@ impl Actor {
         self.prepare_entry(entry, position_ms, open, false)
     }
 
-    fn prepare_entry(
+    fn select_play(&mut self, instance: u64) {
+        self.playback.play_floor = instance;
+        self.playback.playing = Some(Playing::new(instance));
+    }
+
+    pub(super) fn prepare_entry(
         &mut self,
         entry: EntryId,
         position_ms: u64,
@@ -515,7 +524,7 @@ impl Actor {
         let frame = position_ms.saturating_mul(u64::from(rate)) / 1000;
         if !open {
             self.playback.queue.set_current(Some(entry));
-            self.playback.playing = Some(Playing::new(instance));
+            self.select_play(instance);
             self.output.output_at = Some((instance, frame));
             self.playback.seek_hint.set(Some(SeekHint {
                 instance,
@@ -545,7 +554,7 @@ impl Actor {
             }
             tracing::warn!(%error, "output unavailable; retaining current entry");
             self.playback.queue.set_current(Some(entry));
-            self.playback.playing = Some(Playing::new(instance));
+            self.select_play(instance);
             self.engine.pause();
             self.playback.state = PlayState::Paused;
             self.output.output_at = Some((instance, frame));
@@ -569,7 +578,7 @@ impl Actor {
         self.apply_output_transport();
         self.output.output_policy.recovered();
         self.playback.queue.set_current(Some(entry));
-        self.playback.playing = Some(Playing::new(instance));
+        self.select_play(instance);
         self.playback.seek_hint.set(
             (position_ms > 0 || self.playback.state == PlayState::Paused).then_some(SeekHint {
                 instance,
@@ -592,81 +601,81 @@ impl Actor {
 
     /// Tells the engine what follows the entry being heard, if that changed.
     pub(super) fn refresh_next(&mut self) {
-        if self.limits.stop_after_current.is_some() {
+        let Some(p) = &self.playback.playing else {
+            return;
+        };
+        let after = p.instance;
+        let i = &self.playback.instances[&after];
+        if self.limits.stop_after_current.is_some()
+            || self.playback.state == PlayState::Paused && i.deferred_start && !i.start_announced
+        {
             return;
         }
-        if self.playback.playing.as_ref().is_none_or(|p| {
-            let i = &self.playback.instances[&p.instance];
-            self.playback.state == PlayState::Paused && i.deferred_start && !i.start_announced
-        }) {
-            return;
-        }
-        // Also when the entry being heard was removed: then what followed its place, or
-        // nothing (a cleared queue must not keep playing its old next track).
-        let mut next = self.playback.queue.upcoming();
-        for _ in 0..MAX_CONSECUTIVE_FAILURES {
-            match next {
-                Some(entry) if self.playback.failed_next.contains(&entry) => {
-                    next = self
-                        .playback
-                        .queue
-                        .next_after(Some(entry))
-                        .filter(|&e| e != entry);
+        // A failed successor can already have PCM at the device while the
+        // audible cursor still points to its predecessor. Plan replacements
+        // from that committed play before comparing with the pending choice.
+        let queue = &self.playback.queue;
+        let (after, i, mut candidate) = if !self.playback.failed_next.is_empty()
+            && let Some(pos) = self.engine.rendered_position()
+            && pos.entry.0 > after
+            && let Some(tail) = self.playback.instances.get(&pos.entry.0)
+            && tail.failed_tail
+            && queue.entry(tail.entry).is_some()
+        {
+            (pos.entry.0, tail, queue.next_after(Some(tail.entry)))
+        } else {
+            (after, i, queue.upcoming())
+        };
+        let budget = if i.failed_tail {
+            i.failure_budget.saturating_sub(1)
+        } else {
+            MAX_CONSECUTIVE_FAILURES
+        };
+        let after = mpmp_engine::EntryId(after);
+        for left in (1..=budget).rev() {
+            let Some(entry) = candidate else {
+                break;
+            };
+            if !self.playback.failed_next.contains(&entry) {
+                if let Some(id) = self.playback.pending_next
+                    && self.playback.instances[&id].entry == entry
+                {
+                    self.playback.instances.get_mut(&id).unwrap().failure_budget = left;
+                    return;
                 }
-                _ => break,
-            }
-        }
-        if next.is_some_and(|e| self.playback.failed_next.contains(&e)) {
-            next = None;
-        }
-        let pending = self
-            .playback
-            .pending_next
-            .and_then(|i| self.playback.instances.get(&i))
-            .map(|i| i.entry);
-        if next == pending {
-            return;
-        }
-        match next {
-            Some(entry) => match self.new_instance(entry) {
-                Ok((instance, track_ref)) => {
-                    self.engine.set_next(Some(track_ref));
-                    self.playback.pending_next = Some(instance);
-                }
-                Err(err) => {
-                    self.engine.set_next(None);
-                    self.playback.pending_next = None;
-                    self.next_failed(entry, err.code, err.message);
-                    if self.playback.failed_next.len() < MAX_CONSECUTIVE_FAILURES {
-                        self.refresh_next();
+                match self.new_instance(entry) {
+                    Ok((id, track)) => {
+                        self.playback.instances.get_mut(&id).unwrap().failure_budget = left;
+                        self.playback.pending_next = Some(id);
+                        self.engine.set_next_after(after, Some(track));
+                        return;
+                    }
+                    Err(err) => {
+                        self.playback.pending_next = None;
+                        self.engine.set_next_after(after, None);
+                        self.next_failed(entry, err.code, err.message);
                     }
                 }
-            },
-            None => {
-                self.engine.set_next(None);
-                self.playback.pending_next = None;
             }
+            candidate = self
+                .playback
+                .queue
+                .next_after(Some(entry))
+                .filter(|&e| e != entry);
+        }
+        if self.playback.pending_next.take().is_some() {
+            self.engine.set_next_after(after, None);
         }
     }
 
     /// The entry meant to come next cannot be opened: report it now (once) as upcoming,
-    /// record it, and let `refresh_next` skip it.
+    /// and let `refresh_next` skip it.
     pub(super) fn next_failed(&mut self, entry: EntryId, code: ErrorCode, message: String) {
         if self.playback.failed_next.contains(&entry) {
             return;
         }
         tracing::warn!("cannot play the next queue entry {}: {message}", entry.0);
         self.playback.failed_next.push(entry);
-        if let Some(track) = self.playback.queue.entry(entry).map(|e| e.track) {
-            self.record(PlayRecord {
-                track,
-                context: self.playback.queue.context().cloned(),
-                started_at_ms: unix_ms(),
-                played_ms: 0,
-                ended: EndReason::Failed,
-                origin: self.publication.cause.clone(),
-            });
-        }
         self.emit(Event::TrackFailed {
             entry,
             code,
@@ -767,6 +776,7 @@ impl Actor {
         let rate = self
             .engine
             .position()
+            .filter(|p| p.entry.0 == instance_id)
             .map(|p| p.sample_rate)
             .or(instance.track.sample_rate)
             .unwrap_or(44_100);
@@ -780,6 +790,7 @@ impl Actor {
             mpmp_engine::EntryId(instance_id),
             position_ms.saturating_mul(u64::from(rate)) / 1000,
         );
+        self.engine.reset_callback_watch();
         self.playback.seek_hint.set(Some(SeekHint {
             instance: instance_id,
             position_ms,
@@ -819,6 +830,7 @@ impl Actor {
             PlayState::Paused | PlayState::Playing
                 if self.playback.state == PlayState::Paused || self.output.output_at.is_some() =>
             {
+                self.output.waiting_for_rebuilt_callback = false;
                 if self.output.output_at.is_some() {
                     self.playback.state = PlayState::Paused;
                     self.output.output_policy.cancel();
@@ -886,7 +898,7 @@ impl Actor {
         // Commit all rendered transitions before choosing the resume pair. Unlike an
         // output rebuild, Stop must not prepare an automatic successor.
         self.remember_pause_anchor();
-        let frozen = self.engine.freeze_output();
+        let frozen = self.engine.freeze_queue();
         self.reduce_frozen_inner(frozen, self.playback.state, false);
         // An entry that left the queue (removed while it was heard) is no place to resume:
         // then `Resume` continues with what followed it (`Queue::upcoming`).
@@ -906,6 +918,7 @@ impl Actor {
     /// Retired events cannot select a track or authorize output, regardless of how
     /// the session stopped. History must be settled before calling this.
     pub(super) fn retire_session(&mut self) {
+        self.settle_failed_tails(u64::MAX);
         self.playback.playing = None;
         self.playback.instances.clear();
         self.playback.pending_next = None;
@@ -947,8 +960,16 @@ impl Actor {
             if instance.ended.is_some() {
                 return;
             }
+            let ended = if instance.failed_tail {
+                EndReason::Failed
+            } else {
+                ended
+            };
             instance.ended = Some(ended);
-            if instance.deferred_start && !instance.start_announced && heard_ms == 0 {
+            if heard_ms == 0
+                && (ended == EndReason::Failed
+                    || instance.deferred_start && !instance.start_announced)
+            {
                 return;
             }
             let record = PlayRecord {
@@ -960,6 +981,26 @@ impl Actor {
                 origin,
             };
             self.record(record);
+        }
+    }
+
+    /// Settle failed successors once their final rendered count is known.
+    pub(super) fn settle_failed_tails(&mut self, before: u64) {
+        let mut tails: Vec<_> = self
+            .playback
+            .instances
+            .iter()
+            .filter_map(|(&id, i)| {
+                (id < before && i.failed_tail && i.ended.is_none()).then_some(id)
+            })
+            .collect();
+        tails.sort_unstable();
+        for id in tails {
+            self.finish_instance(
+                Playing::new(id),
+                EndReason::Failed,
+                self.publication.cause.clone(),
+            );
         }
     }
 

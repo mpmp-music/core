@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/media-io","crates/engine","crates/output-cpal","crates/storage","crates/library","crates/core","crates/fs-desktop","crates/agent-mcp","crates/test-support","apps/cli","apps/player-mcp"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -35,6 +35,8 @@ hound = "3.5"
 mpmp-library = { path = "crates/library", default-features = false }
 mpmp-fs-desktop = { path = "crates/fs-desktop" }
 lofty = "0.25.4"
+deunicode = "=1.6.2"
+unicode-general-category = "1.1.0"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 chardetng = "1.0.0"
 encoding_rs = "0.8.42"
@@ -66,6 +68,10 @@ image = { version = "=0.25.10", default-features = false, features = ["jpeg", "p
 mpmp-agent-mcp = { path = "crates/agent-mcp", default-features = false }
 rmcp = { version = "=3.6.0", default-features = false }
 tokio = { version = "=1.54.0", default-features = false }
+httpdate = "=1.0.3"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "gzip"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "=1.0.6"
 
 [profile.dev]
 # Line numbers in backtraces, without full debug info: smaller artifacts, faster links.
@@ -75,3 +81,10 @@ debug = "line-tables-only"
 # SQLite is C compiled by build.rs; unoptimized it makes debug-build tests slow.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
+
+[profile.android-release]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+# UniFFI catches Rust panics at the FFI boundary and returns an error to Kotlin.
+panic = "unwind"

@@ -22,17 +22,20 @@ mod journal;
 mod lease;
 mod loudness;
 mod lyrics;
+pub mod metadata;
 mod person;
 mod play_stats;
 mod playlist;
 mod ratings;
 mod scan;
+mod sort_index;
 mod storage_access;
 mod tags;
 mod text;
 mod track_query;
 mod types;
 mod waveform;
+mod works;
 
 pub use agent_records::{AgentRecord, GrantRecord};
 pub use close_progress::{CloseProgress, CloseStage};
@@ -74,19 +77,22 @@ pub use tags::job::{
 };
 pub use text::normalize;
 pub use track_query::{
-    CompareOp, FacetValue, Field, Filter, SortKey, TextOp, TrackQuery, TrackRow, Value,
+    CompareOp, FacetValue, Field, Filter, GainData, SortKey, TextOp, TrackQuery, TrackRow, Value,
 };
 pub use types::{
     Album, AlbumKey, AlbumSort, AlbumSummary, ArtistListSource, ArtistRef, ArtistSummary,
     ArtistView, CueTrack, EndedReason, HistoryEntry, Page, Paged, PlayEvent, PlayEventId,
     ReplayGain, Root, RootId, SCAN_ERROR_LIMIT, ScanError, ScanErrorCode, ScanId, ScanProgress,
-    ScanReport, SearchKind, SearchResults, Track, TrackId, VARIOUS_ARTISTS,
+    ScanReport, SearchFields, SearchKind, SearchResults, Section, Track, TrackId, VARIOUS_ARTISTS,
+    WorkGrouping,
 };
 pub use waveform::{FileVersion, Waveform, WaveformChannel};
 
 pub use loudness::{
-    AlbumLoudnessStatistics, AlbumLoudnessUpdate, AutomaticLoudnessTrack, LoudnessCommit,
-    LoudnessMeasurement, LoudnessSource, LoudnessUpdate,
+    AlbumLoudnessStatistics, AlbumLoudnessUpdate, AutomaticLoudnessTrack, LoudnessCandidates,
+    LoudnessCommit, LoudnessCounts, LoudnessEnqueue, LoudnessEnqueueResult, LoudnessFailure,
+    LoudnessLane, LoudnessMeasurement, LoudnessOverrides, LoudnessPartial, LoudnessQueueEntry,
+    LoudnessRetry, LoudnessSource, LoudnessUpdate,
 };
 
 #[cfg(test)]

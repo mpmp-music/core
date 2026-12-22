@@ -34,7 +34,7 @@ bash scripts/check-no-desktop-fs.sh
 
 对 CUE 补充的整轨，比较退出、重开及未变化扫描前后的曲目 ID、元数据版本和标签。关闭期间删除整张 CUE 后，旧补充值可能保留到音频重读。
 
-自动测量应在后台完成，坏文件不紧循环，重启复用有效统计；波形请求不重复解码同版本。Linux/macOS/Windows 的真实输出、文件持久化和设备恢复必须分别记录，Android 完整应用尚未提供。
+自动测量应在后台完成，坏文件不紧循环，重启复用有效统计；波形请求不重复解码同版本。Linux/macOS/Windows 的真实输出、文件持久化和设备恢复必须分别记录。[mpmp 安卓版](https://github.com/mpmp-music/android)在自己的仓库里用 Android 设备验收，桌面系统的结果不能代替。
 
 无缝测试可在 core 仓库使用既有合成信号，先以低音量运行：
 

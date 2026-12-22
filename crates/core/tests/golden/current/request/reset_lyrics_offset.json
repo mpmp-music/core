@@ -1,0 +1,9 @@
+{
+  "request_id": 101,
+  "idempotency_key": null,
+  "command": {
+    "type": "set_lyrics_offset",
+    "track": null,
+    "delay_ms": null
+  }
+}

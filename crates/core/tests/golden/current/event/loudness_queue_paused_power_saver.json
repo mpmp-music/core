@@ -1,0 +1,20 @@
+{
+  "seq": 5031,
+  "origin": null,
+  "event": {
+    "type": "loudness_queue_changed",
+    "manual": {
+      "state": "paused",
+      "reason": {
+        "type": "system",
+        "reason": "power_saver"
+      },
+      "deferred": 0,
+      "remaining": 3,
+      "done": 2,
+      "total": 5,
+      "current_track": null,
+      "fraction": null
+    }
+  }
+}

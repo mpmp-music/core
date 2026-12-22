@@ -40,7 +40,7 @@ fn selection_announces_metadata_for_every_origin_without_starting() {
             && matches!(&e.event, Event::StateChanged { snapshot }
                 if snapshot.state == PlayState::Stopped
                 && snapshot.current.as_ref().unwrap().entry == entries[1])));
-        assert!(events.iter().any(|e| matches!(e.event,
+        assert!(events.iter().any(|e| matches!(&e.event,
             Event::QueueChanged { queue } if queue.current_index == Some(1))));
         assert!(events.iter().any(|e| matches!(e.event,
             Event::Position { position } if position.entry == entries[1]

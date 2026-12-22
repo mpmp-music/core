@@ -4,7 +4,7 @@ use super::convert::{contract_query, sat_u32};
 use super::errors::library_error;
 use crate::contract::{
     ContractError, ErrorCode, ObjectRef, PlaylistId, PlaylistKind, PlaylistRevision,
-    PlaylistSummary, TrackQuery,
+    PlaylistSummary, TrackId, TrackQuery,
 };
 use mpmp_library::LibraryError;
 
@@ -36,6 +36,11 @@ pub(super) fn playlist_summary(p: &mpmp_library::PlaylistSummary) -> PlaylistSum
         kind,
         track_count: sat_u32(p.track_count),
         duration_ms: p.duration_ms,
+        cover_tracks: p
+            .cover_tracks
+            .iter()
+            .map(|track| TrackId(track.0))
+            .collect(),
         revision: PlaylistRevision(p.revision),
         created_at_ms: p.created_at,
         updated_at_ms: p.updated_at,

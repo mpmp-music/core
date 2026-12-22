@@ -76,7 +76,9 @@ fn track_started_carries_the_signal_path() {
     let file = write_wav("signal.wav", 44_100, 1, 16, &noise(3_000, 16));
     let mut h = Harness::new(format(48_000, 2, SampleType::F32));
     h.engine.play(track(7, &file.0)).unwrap();
-    h.render_until(|e| matches!(e, EngineEvent::TrackStarted { .. }));
+    h.render_until("TrackStarted", |e| {
+        matches!(e, EngineEvent::TrackStarted { .. })
+    });
     let Some(EngineEvent::TrackStarted { entry, signal_path }) = h.seen.first().cloned() else {
         panic!("{:?}", h.seen);
     };
@@ -196,7 +198,7 @@ fn clearing_next_after_a_short_last_track_still_ends_the_queue() {
     let mut h = Harness::new(format(44_100, 2, SampleType::F32));
     h.engine.play(track(1, &fa.0)).unwrap();
     h.engine.set_next(Some(track(2, &fb.0)));
-    let mut out = h.render_until(|e| {
+    let mut out = h.render_until("TrackStarted(2)", |e| {
         matches!(
             e,
             EngineEvent::TrackStarted {

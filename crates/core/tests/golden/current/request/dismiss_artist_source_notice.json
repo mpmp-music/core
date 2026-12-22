@@ -1,0 +1,7 @@
+{
+  "request_id": 121,
+  "idempotency_key": null,
+  "command": {
+    "type": "dismiss_artist_source_notice"
+  }
+}

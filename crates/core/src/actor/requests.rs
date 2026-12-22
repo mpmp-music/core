@@ -122,6 +122,8 @@ impl Actor {
                 .waiting
                 .values_mut()
                 .map(|w| &mut w.answer)
+                .chain(self.metadata.waiting())
+                .chain(self.requests.backup.iter_mut())
                 .chain(self.roots.releasing.values_mut().map(|r| &mut r.answer))
                 .find(|answer| answer.key.as_ref() == Some(key))
         {
@@ -188,6 +190,8 @@ impl Actor {
             answer.key.clone(),
         );
         match flow {
+            Flow::Backup => self.start_backup(answer),
+            Flow::Metadata => self.schedule_metadata(answer),
             Flow::Withdrawn => self.reply(answer, Err(withdrawn()), false),
             Flow::Done(result) => self.finish(answer, result),
             Flow::Check(check) => {

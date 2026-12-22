@@ -2,6 +2,8 @@
 //! every edit, optimistic concurrency via `expected_revision`, shuffle and repeat, and
 //! single-step undo per revision. Edits that change nothing leave the revision alone.
 
+use std::collections::HashSet;
+
 use crate::contract::{
     ContractError, EntryId, ErrorCode, InsertAt, ObjectRef, PlayContext, QueueRevision as Revision,
     RepeatMode, TrackId,
@@ -141,10 +143,17 @@ impl Queue {
 
     /// Playback moved to `id` (not a queue edit: the revision stays).
     pub fn set_current(&mut self, id: Option<EntryId>) {
-        self.current = id.filter(|&id| self.index_of(id).is_some());
-        if self.current.is_some() {
+        let current = id.filter(|&id| self.index_of(id).is_some());
+        if current.is_some() {
             self.successor = None;
+        } else if id.is_some()
+            && let Some(previous) = self.current
+        {
+            // The device had already accepted the next track when it was
+            // removed. Keep the surviving queue position as for remove().
+            self.successor = self.next_after_in_order(previous);
         }
+        self.current = current;
     }
 
     /// Playback starts at `id` on request (play, jump): while shuffled, the play order is
@@ -288,6 +297,69 @@ impl Queue {
         Ok(true)
     }
 
+    pub fn move_after_current(
+        &mut self,
+        ids: &[EntryId],
+        expected_revision: Revision,
+        expected_current: EntryId,
+    ) -> Edit<bool> {
+        self.check(Some(expected_revision))?;
+        let current = self.current.ok_or_else(|| {
+            ContractError::invalid(ErrorCode::NothingPlaying, "no current queue entry")
+        })?;
+        if current != expected_current {
+            return Err(ContractError::conflict(
+                ErrorCode::EntryNotCurrent,
+                "the move anchor is no longer current",
+                expected_current.0,
+                current.0,
+            )
+            .with_field("command.expected_current"));
+        }
+
+        let mut selected: HashSet<_> = ids.iter().copied().collect();
+        selected.remove(&current);
+        if selected.is_empty() {
+            return Ok(false);
+        }
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut moved = Vec::with_capacity(selected.len().min(self.entries.len()));
+        for &entry in &self.entries {
+            if selected.remove(&entry.id) {
+                moved.push(entry);
+            } else {
+                entries.push(entry);
+            }
+        }
+        if !selected.is_empty() {
+            let missing = ids
+                .iter()
+                .copied()
+                .filter(|id| selected.remove(id))
+                .map(|id| ObjectRef::Entry { id })
+                .collect();
+            return Err(ContractError::not_found(
+                ErrorCode::EntryNotFound,
+                "selected queue entries are missing",
+            )
+            .with_field("command.entries")
+            .with_missing(missing));
+        }
+        let after = entries
+            .iter()
+            .position(|entry| entry.id == current)
+            .unwrap()
+            + 1;
+        entries.splice(after..after, moved);
+        if entries == self.entries {
+            return Ok(false);
+        }
+        self.save();
+        self.entries = entries;
+        self.bump();
+        Ok(true)
+    }
+
     /// Empties the queue: whether there was anything to clear.
     pub fn clear(&mut self, expected: Option<Revision>) -> Edit<bool> {
         self.check(expected)?;
@@ -383,6 +455,33 @@ impl Queue {
                 .then(|| order.first().copied())
                 .flatten()
         })
+    }
+
+    /// The finite upcoming play order, with at most one wrap for repeat-all.
+    pub fn upcoming_tracks(&self) -> Vec<TrackId> {
+        if self.repeat == RepeatMode::One && self.current.is_some() {
+            return vec![];
+        }
+        let order = self.play_order();
+        let start = self
+            .current
+            .and_then(|id| order.iter().position(|&e| e == id))
+            .map_or(0, |index| index + 1);
+        let wrap = if self.repeat == RepeatMode::All {
+            start.saturating_sub(1)
+        } else {
+            0
+        };
+        let tracks: std::collections::HashMap<_, _> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.id, entry.track))
+            .collect();
+        order[start..]
+            .iter()
+            .chain(&order[..wrap])
+            .filter_map(|id| tracks.get(id).copied())
+            .collect()
     }
 
     /// The entry after `from` in play order, ignoring repeat modes.
@@ -483,6 +582,28 @@ mod tests {
 
     fn track_order(q: &Queue) -> Vec<i64> {
         q.entries().iter().map(|e| e.track.0).collect()
+    }
+
+    #[test]
+    fn loudness_uses_shuffled_play_order_and_wraps_once_for_repeat_all() {
+        let mut q = Queue::with_seeds(1, 1);
+        let ids = q.replace(&tracks(&[10, 11, 12, 13, 14]), None);
+        q.set_current(Some(ids[2]));
+        assert_eq!(q.upcoming_tracks(), tracks(&[13, 14]));
+        q.set_repeat(RepeatMode::All);
+        assert_eq!(q.upcoming_tracks(), tracks(&[13, 14, 10, 11]));
+        q.set_shuffle(true);
+        q.set_current(q.next_after(q.current()));
+        let mut next = q.current();
+        let expected = (0..4)
+            .map(|_| {
+                next = q.next_after(next);
+                q.entry(next.unwrap()).unwrap().track
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(q.upcoming_tracks(), expected);
+        q.set_repeat(RepeatMode::One);
+        assert!(q.upcoming_tracks().is_empty());
     }
 
     #[test]

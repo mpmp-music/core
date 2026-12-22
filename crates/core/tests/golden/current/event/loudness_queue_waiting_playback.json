@@ -1,0 +1,19 @@
+{
+  "seq": 5032,
+  "origin": null,
+  "event": {
+    "type": "loudness_queue_changed",
+    "manual": {
+      "state": "waiting",
+      "reason": null,
+      "waiting_for": "playback",
+      "next_check_at_ms": 1800000060000,
+      "deferred": 2,
+      "remaining": 1,
+      "done": 2,
+      "total": 3,
+      "current_track": null,
+      "fraction": null
+    }
+  }
+}

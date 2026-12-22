@@ -12,6 +12,7 @@ pub(crate) enum Kind {
     /// The tags in a track's file (tag edits).
     Tags,
     Cover,
+    AlbumSettings,
 }
 
 impl Kind {
@@ -23,6 +24,7 @@ impl Kind {
             Kind::Root => "root",
             Kind::Tags => "track_tags",
             Kind::Cover => "track_cover",
+            Kind::AlbumSettings => "album_settings",
         }
     }
 
@@ -34,16 +36,24 @@ impl Kind {
             "root" => Kind::Root,
             "track_tags" => Kind::Tags,
             "track_cover" => Kind::Cover,
+            "album_settings" => Kind::AlbumSettings,
             _ => return None,
         })
     }
 
-    pub(super) fn object(self, id: i64) -> ActionTarget {
-        match self {
+    pub(super) fn object(self, conn: &Connection, id: i64) -> Result<ActionTarget> {
+        Ok(match self {
             Kind::Track | Kind::Tags | Kind::Cover => ActionTarget::Track { id: TrackId(id) },
             Kind::Playlist | Kind::Trash => ActionTarget::Playlist { id: PlaylistId(id) },
             Kind::Root => ActionTarget::Root { id: RootId(id) },
-        }
+            Kind::AlbumSettings => ActionTarget::Album {
+                key: conn.query_row(
+                    "SELECT album_key FROM album_settings WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )?,
+            },
+        })
     }
 }
 
@@ -80,6 +90,7 @@ pub(super) fn version_of(conn: &Connection, kind: Kind, id: i64) -> Result<Optio
         Kind::Playlist => "SELECT revision FROM playlists WHERE id = ?1",
         Kind::Trash => "SELECT trash_version FROM playlists WHERE id = ?1",
         Kind::Root => "SELECT version FROM roots WHERE id = ?1",
+        Kind::AlbumSettings => "SELECT version FROM album_settings WHERE id = ?1",
         Kind::Cover => {
             "SELECT COALESCE((SELECT MAX(version_after) FROM action_targets
                               WHERE kind = 'track_cover' AND object_id = ?1), 0)
@@ -120,6 +131,9 @@ pub(crate) fn bump(conn: &Connection, kind: Kind, id: i64, now: i64) -> Result<T
             .execute(params![id, after])?,
         Kind::Root => conn
             .prepare_cached("UPDATE roots SET version = ?2 WHERE id = ?1")?
+            .execute(params![id, after])?,
+        Kind::AlbumSettings => conn
+            .prepare_cached("UPDATE album_settings SET version=?2 WHERE id=?1")?
             .execute(params![id, after])?,
         // Kept by the target row the action records.
         Kind::Tags | Kind::Cover => 0,

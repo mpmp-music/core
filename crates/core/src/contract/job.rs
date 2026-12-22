@@ -6,6 +6,7 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum JobKind {
+    Metadata,
     CoverEdit,
     /// A library scan.
     Scan,
@@ -63,6 +64,9 @@ pub struct JobError {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum JobCounts {
+    Metadata {
+        candidate_count: u32,
+    },
     /// Compact terminal cover counts; full file arrays require Job.
     CoverEdit {
         /// Successfully written files.
@@ -136,6 +140,10 @@ pub enum JobOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum JobReport {
+    Metadata {
+        state: MetadataState,
+        candidate_count: u32,
+    },
     /// Terminal per-file cover edit results. Failures may retain durable recovery facts.
     CoverEdit {
         /// Successfully written target IDs.

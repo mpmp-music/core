@@ -25,7 +25,7 @@ pub(crate) struct TrackStart {
     pub source_channels: usize,
     /// Track frame of the first input frame that will follow.
     pub source_start: u64,
-    /// False when restarting inside a track (seek): no `TrackStarted` event then.
+    /// The first frame still owes a start, including after an early seek.
     pub track_start: bool,
     /// The track's output may not be exact 16-bit values ([`flags::NEEDS_DITHER`]).
     pub needs_dither: bool,
@@ -147,10 +147,20 @@ enum Boundary {
     Fresh(Generation),
 }
 
+/// A speculative end. Only the last track's zero-padded tail can still
+/// change when the next input arrives.
+struct Drain {
+    stream: Stream,
+    generation: Generation,
+    tail: Mark,
+    restart: Option<(u64, u64)>,
+}
+
 pub(crate) struct Pipeline {
     out_rate: u32,
     out_channels: usize,
     stream: Option<Stream>,
+    drained: Option<Drain>,
     pending: VecDeque<Piece>,
     /// The last track boundary, while it can still be rewound.
     boundary: Option<Boundary>,
@@ -163,6 +173,7 @@ impl Pipeline {
             out_rate,
             out_channels,
             stream: None,
+            drained: None,
             pending: VecDeque::new(),
             boundary: None,
             resampled: Vec::new(),
@@ -195,6 +206,7 @@ impl Pipeline {
             });
         } else {
             self.finish()?;
+            self.drained = None;
             let mut stream = Stream::new(start.source_rate, start.source_channels, self.out_rate)?;
             stream.marks.push(Mark {
                 in_index: 0,
@@ -207,6 +219,12 @@ impl Pipeline {
                 .then_some(Boundary::Fresh(start.generation));
         }
         Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn input_offset(&self) -> u64 {
+        let stream = self.stream.as_ref().unwrap();
+        stream.in_total - stream.base_in
     }
 
     /// Feeds interleaved input of the current track at its source channel count.
@@ -231,9 +249,63 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Drains the current stream: every input frame now has its output. Called at the end
-    /// of the queue and before a format change.
-    pub fn finish(&mut self) -> Result<(), EngineError> {
+    /// Publish the final frames without committing a gapless boundary.
+    pub fn drain(&mut self, generation: Generation) -> Result<(), EngineError> {
+        let Some(stream) = &self.stream else {
+            return Ok(());
+        };
+        let last = *stream.marks.last().expect("a stream starts with a mark");
+        let tail = Mark {
+            in_index: stream.in_total,
+            out_index: stream.out_total.max(last.out_index),
+            start: last.start,
+        };
+        let restart = stream.restart_point(stream.in_total);
+        let pending = self.pending.len();
+        self.flush_tail()?;
+        // A short successor may share the flush with its predecessor. Keep
+        // earlier marks in their own generations so cancelling it preserves A.
+        for piece in self.pending.iter_mut().skip(pending) {
+            if piece.mark.start.generation == last.start.generation {
+                piece.mark.start.generation = generation;
+            }
+        }
+        let stream = self.stream.take().expect("just drained");
+        self.drained = Some(Drain {
+            stream,
+            generation,
+            tail,
+            restart,
+        });
+        Ok(())
+    }
+
+    /// The next decoder has actual PCM. Rebuild the resampler only if the
+    /// renderer has not committed any part of the zero-padded tail.
+    pub fn begin_after_drain(
+        &mut self,
+        start: TrackStart,
+        cancel: impl FnOnce(Generation) -> bool,
+    ) -> Result<(), EngineError> {
+        if let Some(drain) = self.drained.take()
+            && drain.stream.resampler.is_some()
+            && drain.stream.rate == start.source_rate
+            && drain.stream.channels == start.source_channels
+            && cancel(drain.generation)
+        {
+            self.stream = Some(drain.stream);
+            self.rebuild_before(drain.tail, drain.tail.out_index, drain.restart)?;
+        }
+        self.begin(start)
+    }
+
+    fn finish(&mut self) -> Result<(), EngineError> {
+        self.flush_tail()?;
+        self.stream = None;
+        Ok(())
+    }
+
+    fn flush_tail(&mut self) -> Result<(), EngineError> {
         let Some(stream) = self.stream.as_mut() else {
             return Ok(());
         };
@@ -246,13 +318,13 @@ impl Pipeline {
             self.emit(before, &resampled);
             self.resampled = resampled;
         }
-        self.stream = None;
         Ok(())
     }
 
     /// Drops everything: queued output, stream state, the rewindable boundary.
     pub fn reset(&mut self) {
         self.stream = None;
+        self.drained = None;
         self.pending.clear();
         self.boundary = None;
     }
@@ -270,6 +342,9 @@ impl Pipeline {
         };
         if !matches {
             return Ok(false);
+        }
+        if self.stream.is_none() {
+            self.stream = self.drained.take().map(|d| d.stream);
         }
         match self.boundary.take() {
             Some(Boundary::Fresh(generation)) => {
@@ -437,14 +512,28 @@ impl Pipeline {
         }
     }
 
+    /// A positive input range may round to zero device frames when the
+    /// preceding range already rounded up at a shared resampler boundary.
+    pub fn track_has_frames(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| {
+            s.marks
+                .last()
+                .is_some_and(|m| s.out_for(s.in_total) > m.out_index)
+        })
+    }
+
     pub fn has_output(&self) -> bool {
         !self.pending.is_empty()
     }
 
     /// Whether more output of `entry` may still come out of the pipeline: queued pieces,
-    /// or input still inside the resampler (its mark is in the running stream).
+    /// input still inside the resampler, or a drained tail that can be rebuilt.
     pub fn holds(&self, entry: EntryId) -> bool {
         self.pending.iter().any(|p| p.mark.start.entry == entry)
+            || self
+                .drained
+                .as_ref()
+                .is_some_and(|d| d.stream.resampler.is_some() && d.tail.start.entry == entry)
             || self
                 .stream
                 .as_ref()

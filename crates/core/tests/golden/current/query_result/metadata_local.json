@@ -1,0 +1,14 @@
+{
+  "type": "metadata_status",
+  "status": {
+    "mode": "pin",
+    "revision": "r7",
+    "state": "running",
+    "job": 1792500000019,
+    "stage": "local",
+    "provider": "lrclib",
+    "updated_at_ms": 1792540800000,
+    "retry_at_ms": null,
+    "error": null
+  }
+}

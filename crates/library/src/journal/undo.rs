@@ -75,6 +75,7 @@ pub(crate) fn describe_undo(conn: &Connection, id: ActionId, now: i64) -> Result
         .ok_or_else(|| LibraryError::Corrupt(format!("inverse of action {id}")))?;
     let (kind, writes) = match &inverse {
         Inverse::Ratings(_) => ("set_rating", false),
+        Inverse::AlbumWorkGrouping(..) => ("library.set_album_work_grouping", false),
         Inverse::Loved(_) => ("set_loved", false),
         Inverse::Playlist(_, _) => ("playlist_edit", false),
         Inverse::Root(_, RootOp::Remove) => ("remove_root", false),
@@ -109,6 +110,7 @@ pub(crate) fn describe_undo(conn: &Connection, id: ActionId, now: i64) -> Result
                 (stored_kind.as_str(), &inverse),
                 ("set_rating", Inverse::Ratings(_))
                     | ("set_loved", Inverse::Loved(_))
+                    | ("set_album_work_grouping", Inverse::AlbumWorkGrouping(..))
                     | ("root_add" | "root_remove", Inverse::Root(_, _))
                     | ("tag_edit", Inverse::Tags(_))
                     | ("cover_edit", Inverse::Covers(_))
@@ -137,7 +139,10 @@ pub(crate) fn describe_undo(conn: &Connection, id: ActionId, now: i64) -> Result
     let mut hash = Sha256::new();
     hash.update(&bytes);
     hash.update(format!("{id:?}{chain:?}{targets:?}"));
-    let mut objects: Vec<_> = targets.iter().map(|t| t.kind.object(t.id)).collect();
+    let mut objects = targets
+        .iter()
+        .map(|t| t.kind.object(conn, t.id))
+        .collect::<Result<Vec<_>>>()?;
     objects.sort_unstable();
     objects.dedup();
     let mut effective = match &inverse {
@@ -149,6 +154,7 @@ pub(crate) fn describe_undo(conn: &Connection, id: ActionId, now: i64) -> Result
             .iter()
             .map(|(id, _)| ActionTarget::Track { id: TrackId(*id) })
             .collect(),
+        Inverse::AlbumWorkGrouping(id, _) => vec![Kind::AlbumSettings.object(conn, *id)?],
         Inverse::Playlist(id, _) => vec![ActionTarget::Playlist { id: *id }],
         Inverse::Root(id, _) => vec![ActionTarget::Root { id: *id }],
         Inverse::Covers(files) => files
@@ -354,7 +360,7 @@ pub(super) fn undoable(
             None => i64::MIN,
         };
         if current != t.state_after {
-            changed.push(t.kind.object(t.id));
+            changed.push(t.kind.object(tx, t.id)?);
         }
     }
     if !changed.is_empty() {
@@ -423,6 +429,7 @@ fn effect(undone: ActionId, targets: &[Target]) -> UndoEffect {
         tracks: Vec::new(),
         playlists: Vec::new(),
         roots: Vec::new(),
+        albums: false,
     };
     let mut playlists = HashSet::new();
     for t in targets {
@@ -434,6 +441,7 @@ fn effect(undone: ActionId, targets: &[Target]) -> UndoEffect {
                 }
             }
             Kind::Root => effect.roots.push(RootId(t.id)),
+            Kind::AlbumSettings => effect.albums = true,
         }
     }
     effect
@@ -447,6 +455,9 @@ fn apply(
     now: i64,
 ) -> Result<Inverse> {
     Ok(match inverse {
+        Inverse::AlbumWorkGrouping(id, mode) => {
+            Inverse::AlbumWorkGrouping(*id, crate::works::apply_mode(tx, *id, *mode)?)
+        }
         Inverse::Ratings(values) => Inverse::Ratings(ratings::apply_ratings(tx, values)?),
         Inverse::Loved(values) => Inverse::Loved(ratings::apply_loved(tx, values)?),
         Inverse::Playlist(id, op) => Inverse::Playlist(*id, playlist::apply_op(tx, *id, op, now)?),

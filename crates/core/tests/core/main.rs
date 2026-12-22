@@ -53,6 +53,7 @@ fn info(id: i64, title: &str, album: &str, no: u32) -> TrackInfo {
 struct MemoryCatalog {
     tracks: HashMap<TrackId, (TrackInfo, PathBuf)>,
     plays: Mutex<Vec<PlayRecord>>,
+    on_record_play: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MemoryCatalog {
@@ -113,6 +114,16 @@ impl mpmp_core::catalog::Browse for MemoryCatalog {
             }
             _ => Vec::new(),
         })
+    }
+
+    fn play_context_label(&self, context: &PlayContext) -> Option<String> {
+        let PlayContext::Album { key } = context else {
+            return None;
+        };
+        self.tracks
+            .values()
+            .find(|(track, _)| &track.album_key == key)
+            .and_then(|(track, _)| track.album.clone())
     }
 
     fn query(&self, _query: &Query) -> QueryResult {
@@ -186,6 +197,10 @@ impl mpmp_core::catalog::TagsAndCovers for MemoryCatalog {}
 impl mpmp_core::catalog::PlaybackHistory for MemoryCatalog {
     fn record_play(&self, record: PlayRecord) {
         self.plays.lock().unwrap().push(record);
+        let callback = self.on_record_play.lock().unwrap().take();
+        if let Some(callback) = callback {
+            callback();
+        }
     }
 }
 

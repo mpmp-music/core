@@ -117,6 +117,8 @@ pub struct StreamRequest {
     pub device: Option<DeviceId>,
     pub format: StreamFormat,
     pub share_mode: ShareMode,
+    /// Open without starting callbacks on backends that control native transport.
+    pub start_paused: bool,
     /// Where the backend reports device events. Backends must never block on it.
     pub events: OutputEventSink,
 }
@@ -135,6 +137,8 @@ pub enum OutputEvent {
     Unknown,
     /// A callback timestamp exceeded the engine's buffered-audio timing budget.
     ClockUnreliable,
+    /// The default stream must reopen. The platform host separately reports physical unplug.
+    DefaultStreamInvalidated,
 }
 
 /// Native facts about the route of one output stream. Never serialized.
@@ -205,6 +209,10 @@ pub struct OutputEventSink {
 }
 
 impl OutputEventSink {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn new(generation: u64, wake: Sender<()>) -> Self {
         Self {
             generation,
@@ -329,6 +337,13 @@ pub trait Renderer: Send + 'static {
     fn render(&mut self, out: SampleBufMut<'_>, info: &RenderInfo);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamLatency {
+    pub duration: Duration,
+    pub estimated: bool,
+    pub buffer_frames: Option<u32>,
+}
+
 /// An open stream. Dropping it closes the stream.
 pub trait OutputStream: Send {
     /// Identity bound by the opened stream, independent of the requested default.
@@ -336,9 +351,22 @@ pub trait OutputStream: Send {
         None
     }
     fn format(&self) -> StreamFormat;
+    /// Backend latency for this stream, excluding the engine's own buffering.
+    fn latency(&self) -> Option<StreamLatency> {
+        None
+    }
+    fn set_running(&mut self, _running: bool) -> Result<(), OutputError> {
+        Err(OutputError::Backend(
+            "native stream transport unavailable".into(),
+        ))
+    }
 }
 
 pub trait OutputBackend: Send {
+    /// The backend honors start_paused and can pause/start an existing stream.
+    fn controls_stream_transport(&self) -> bool {
+        false
+    }
     /// Actor-only commit after validating the public list and observation token.
     fn commit_discovery(&mut self, _result: DiscoveredDevices) {}
     /// Fast factory for an independent, read-only operation. It must not perform

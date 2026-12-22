@@ -103,6 +103,7 @@ mod tests {
                 device: None,
                 format,
                 share_mode: ShareMode::Shared,
+                start_paused: false,
                 events: OutputEventSink::new(1, tx),
             };
             let mut primary = NullOutput::new(format);

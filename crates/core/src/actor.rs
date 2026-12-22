@@ -2,7 +2,7 @@
 //! the engine, handles commands in order and fans events out to subscribers. Queue and
 //! state queries read the snapshot it publishes; library queries never reach it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TrySendError, select, tick};
 use mpmp_engine::output::policy;
-use mpmp_engine::{BitPerfect, Engine, EngineError, EngineEvent, SignalPath, TrackRef};
+use mpmp_engine::{
+    BitPerfect, Engine, EngineError, QueueEvent as EngineEvent, SignalPath, TrackRef,
+};
 
 use crate::SubscribeOptions;
 use crate::catalog::{Catalog, PlayRecord, Recorded, ScanEvent, ScanResult, TagFiles, TagJobEvent};
@@ -49,9 +51,6 @@ const POSITION_EVERY: Duration = Duration::from_millis(250);
 /// How long an automatic pass waits for a library scan that has started.
 const AUTOMATIC_SCAN_WAIT: Duration = Duration::from_secs(60);
 
-/// How long an automatic pass that was cancelled waits before it goes on.
-const AUTOMATIC_RESUME: Duration = Duration::from_secs(30);
-
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 const SAVE_POSITION_EVERY: Duration = Duration::from_secs(10);
@@ -73,6 +72,7 @@ const IDEMPOTENCY_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Available API capabilities (`Snapshot::features`).
 const FEATURES: &[&str] = &[
+    "artist_cover_fallback",
     "multi_artist",
     "cover_edit",
     "playback_limits",
@@ -84,11 +84,16 @@ const FEATURES: &[&str] = &[
     "cue",
     "edit_tags",
     "automatic_loudness",
+    "loudness_policy",
+    "loudness_queue",
+    "loudness_partial",
+    "loudness_needed",
     "paused_navigation",
     "track_rows",
     "album_paging",
     "search_paging",
     "enqueue_expected_current",
+    "move_after_current",
     "playlist_playback_guards",
     "release_root",
     "queue_candidates",
@@ -96,9 +101,21 @@ const FEATURES: &[&str] = &[
     "job_queries",
     "action_details",
     "scan_error_codes",
+    "library_sections",
+    "album_work_grouping",
 ];
 
+mod metadata;
+pub(crate) use metadata::MetadataJobs;
 pub(crate) enum Msg {
+    Backup(Box<backup::Outcome>),
+    MetadataDisk(Box<metadata::DiskResult>),
+    CheckPinnedLocal(Box<crate::metadata::Input>),
+    PinnedLocal(Box<crate::metadata::Input>, Option<bool>),
+    #[cfg(feature = "online-metadata")]
+    Metadata(crate::metadata::worker::Update),
+    #[cfg(feature = "online-metadata")]
+    ArtistMetadata(crate::metadata::artist_online::Update),
     OutputQuery {
         query: crate::contract::Query,
         reply: Sender<crate::contract::QueryResult>,
@@ -145,18 +162,17 @@ pub(crate) enum Msg {
         job: JobId,
         event: TagJobEvent,
     },
-    Loudness {
-        job: JobId,
-        event: crate::loudness_scan::LoudnessEvent,
+    LoudnessChanged(Vec<TrackId>),
+    LoudnessQueueChanged {
+        manual: crate::contract::LoudnessQueueStatus,
     },
-    /// Background measurement saved values of these tracks (`warmed`: one measured for a
-    /// waveform, outside an automatic pass, whose album may now be complete).
-    AutomaticLoudnessChanged {
-        tracks: Vec<TrackId>,
-        warmed: bool,
+    LoudnessWarmed {
+        track: TrackId,
+        album: mpmp_library::AlbumKey,
     },
-    /// Waveform warming found a changed or missing file for the first time.
+    /// A waveform found a changed or missing file for the first time.
     AutomaticRescan,
+    LoudnessRetryScan(Vec<RootId>),
     ScanRoots {
         roots: Vec<RootId>,
         reply: Sender<Result<JobId, ContractError>>,
@@ -188,10 +204,14 @@ pub(crate) enum Msg {
 pub(crate) struct Published {
     pub snapshot: Snapshot,
     pub queue: Arc<Vec<(EntryId, TrackId)>>,
+    pub sleep_deadline: Option<u64>,
 }
 
 /// A snapshot before the actor has published anything.
-pub(crate) fn empty_snapshot(capabilities: mpmp_storage::WriteCapabilities) -> Snapshot {
+pub(crate) fn empty_snapshot(
+    capabilities: mpmp_storage::WriteCapabilities,
+    sort_index_and_works: bool,
+) -> Snapshot {
     Snapshot {
         seq: 0,
         contract_version: CONTRACT_VERSION,
@@ -201,6 +221,7 @@ pub(crate) fn empty_snapshot(capabilities: mpmp_storage::WriteCapabilities) -> S
             .filter(|f| match **f {
                 "cover_edit" => capabilities.durable_replace,
                 "edit_tags" => capabilities.durable_replace && capabilities.legacy_tag_write,
+                "library_sections" | "album_work_grouping" => sort_index_and_works,
                 _ => true,
             })
             .map(|f| (*f).to_owned())
@@ -235,6 +256,8 @@ const MAX_ATTEMPTS: u32 = 8;
 const ROOT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct Actor {
+    pub(crate) cancel_backup: Arc<std::sync::atomic::AtomicBool>,
+    metadata: MetadataJobs,
     job_history: Arc<Mutex<crate::jobs::JobHistory>>,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
@@ -271,6 +294,7 @@ pub(crate) struct Actor {
 
 /// The core's inputs besides the engine: where things are kept and the platform's rules.
 pub(crate) struct Parts {
+    pub metadata: MetadataJobs,
     pub job_history: Arc<Mutex<crate::jobs::JobHistory>>,
     pub root_access: Arc<crate::root_access::RootAccess>,
     pub catalog: Arc<dyn Catalog>,
@@ -283,7 +307,8 @@ pub(crate) struct Parts {
     /// Problems known when core starts.
     pub problems: Vec<Problem>,
     pub waveforms: WaveformWorker,
-    pub loudness: crate::loudness_scan::LoudnessWorker,
+    pub loudness: crate::loudness_scheduler::LoudnessWorker,
+    pub loudness_policy: crate::contract::LoudnessPolicy,
     pub automatic_loudness: bool,
     pub playback_clock: Arc<dyn mpmp_engine::SuspendClock>,
     pub playback_deadline: Arc<mpmp_engine::PlaybackDeadline>,
@@ -298,6 +323,7 @@ impl Actor {
         epoch: Instant,
     ) -> Self {
         let Parts {
+            metadata,
             job_history,
             root_access,
             catalog,
@@ -310,6 +336,7 @@ impl Actor {
             problems,
             waveforms,
             loudness,
+            loudness_policy,
             automatic_loudness,
             playback_clock,
             playback_deadline,
@@ -333,7 +360,7 @@ impl Actor {
                 _root: root,
             }))
         }));
-        let engine_events = engine.events();
+        let engine_events = engine.queue_events();
         let output_events = engine.output_events();
         let now = unix_ms().max(0) as u64;
         let initial_selection = engine.selected_output_device().map_or(
@@ -341,6 +368,8 @@ impl Actor {
             |id| crate::contract::OutputDeviceSelection::Device { id: id.0 },
         );
         let mut actor = Self {
+            cancel_backup: Arc::default(),
+            metadata,
             job_history,
             root_access,
             shutdown_stage: Arc::default(),
@@ -357,6 +386,7 @@ impl Actor {
             output: OutputState {
                 output_events,
                 output_policy: Default::default(),
+                waiting_for_rebuilt_callback: false,
                 output_at: None,
                 unrendered_resume: None,
                 output_failure_serial: 0,
@@ -389,6 +419,7 @@ impl Actor {
                 state: PlayState::Stopped,
                 instances: HashMap::new(),
                 next_instance: 0,
+                play_floor: 0,
                 playing: None,
                 pending_next: None,
                 failed_next: Vec::new(),
@@ -401,6 +432,7 @@ impl Actor {
                 state_seq: 0,
                 cause: None,
                 announced_queue: QueueSummary::default(),
+                queue_context: RefCell::default(),
             },
             epoch,
             persistence: PersistenceState {
@@ -413,6 +445,8 @@ impl Actor {
                 volume: 1.0,
                 muted: false,
                 replay_gain: ReplayGainSettings::default(),
+                loudness_policy,
+                loudness_policy_selected: false,
             },
             confirmations: ConfirmationState {
                 held: HashMap::new(),
@@ -441,6 +475,9 @@ impl Actor {
             },
             problems,
             requests: RequestState {
+                backup: None,
+                backup_thread: None,
+                deferred_scans: Vec::new(),
                 waiting: HashMap::new(),
                 next_waiting: 0,
             },
@@ -454,14 +491,9 @@ impl Actor {
             workers: WorkerState {
                 waveforms,
                 loudness,
-                loudness_job: None,
                 automatic_loudness,
-                automatic_dirty: automatic_loudness,
-                awaiting_startup_scan: false,
-                automatic_job: None,
-                automatic_retry_at: None,
-                automatic_failures: 0,
-                automatic_rescan: false,
+                awaiting_startup_scan: true,
+                loudness_playback: None,
                 waveform_tracks: Vec::new(),
                 tag_jobs: HashMap::new(),
                 cover_jobs: std::collections::HashSet::new(),
@@ -476,7 +508,6 @@ impl Actor {
     }
 
     pub fn run(mut self, startup_scan_by_host: bool) {
-        self.workers.awaiting_startup_scan = startup_scan_by_host;
         let ticker = tick(POSITION_EVERY);
         let output_poll = tick(Duration::from_millis(25));
         // After a library upgrade that needs every file re-read (e.g. to collect all
@@ -496,8 +527,9 @@ impl Actor {
                 }
             }
         }
-        if !self.workers.awaiting_startup_scan {
-            self.start_automatic_loudness();
+        self.tell_loudness();
+        if !startup_scan_by_host && self.scans.jobs.is_empty() {
+            self.baseline_loudness();
         }
         self.tell_waveforms();
         let mut stopping = false;
@@ -532,6 +564,7 @@ impl Actor {
                     match msg {
                         Ok(Msg::Shutdown) if !stopping => {
                             stopping = true;
+                            self.metadata.stop();
                             self.set_shutdown_stage(ShutdownStage::FreezingOutput);
                             self.cancel_output_reads();
                             shutdown_decode = self.freeze_for_shutdown();
@@ -546,7 +579,7 @@ impl Actor {
                         }
                         Err(_) => break,
                         Ok(msg) if stopping => match msg {
-                            Msg::Scan(_) | Msg::TagJob { .. } | Msg::Loudness { .. } => {
+                            Msg::Scan(_) | Msg::TagJob { .. } => {
                                 self.handle(msg)
                             }
 
@@ -575,6 +608,7 @@ impl Actor {
                     if stopping {
                         continue;
                     }
+                    self.check_metadata();
                     let start = self.on_tick();
                     if !self.check_catalog() && !start {
                         continue;
@@ -585,13 +619,18 @@ impl Actor {
                 continue;
             }
             self.check_catalog();
-            self.start_automatic_loudness();
+            self.check_metadata();
+            self.tell_loudness();
             self.publish();
             self.tell_waveforms();
         }
         // Drop the last receiver and every queued reply sender before joining workers.
         // While draining jobs above, their completion notifications still use this queue.
+        self.cancel_backup
+            .store(true, std::sync::atomic::Ordering::Release);
         self.rx = crossbeam_channel::never();
+        self.join_backup();
+        self.requests.backup.take();
         self.cancel_output_reads();
         self.workers.waveforms.cancel();
         self.workers.loudness.cancel();
@@ -706,24 +745,44 @@ impl Actor {
                 let _ = reply.send(());
             }
             Msg::Failure(error) => self.note(&error),
+            Msg::Backup(outcome) => self.backup_ready(*outcome),
             // Computed in the background: no command caused it (guarantee 5).
+            Msg::MetadataDisk(result) => self.metadata_disk_done(*result),
+            Msg::CheckPinnedLocal(input) => self.check_pinned_local(*input),
+            Msg::PinnedLocal(input, plain) => self.pinned_local(*input, plain),
+            #[cfg(feature = "online-metadata")]
+            Msg::Metadata(update) => self.metadata_update(update),
+            #[cfg(feature = "online-metadata")]
+            Msg::ArtistMetadata(update) => self.artist_metadata_update(update),
             Msg::WaveformReady(track) => self.emit_as(None, Event::WaveformReady { track }),
             Msg::TagJob { job, event } => self.on_tag_job(job, event),
-            Msg::Loudness { job, event } => self.on_loudness(job, event),
-            // Computed in the background: no command caused it (guarantee 5).
-            Msg::AutomaticLoudnessChanged { tracks, warmed } => {
-                if warmed {
-                    self.workers.automatic_dirty = true;
-                }
-                if self.refresh_loaded_tracks() {
+            Msg::LoudnessChanged(tracks) => {
+                if self.refresh_loaded_gains(true, GainChangeReason::LoudnessRefresh) {
                     self.emit_state_as(None);
                 }
-                self.emit_as(None, Event::TracksChanged { tracks });
+                self.emit_recorded_as(None, Event::TracksChanged { tracks });
                 self.emit_as(None, Event::LibraryChanged);
             }
-            Msg::AutomaticRescan => {
-                self.workers.automatic_rescan = true;
-                self.workers.automatic_dirty = true;
+            Msg::LoudnessQueueChanged { manual } => {
+                self.emit_as(None, Event::LoudnessQueueChanged { manual });
+            }
+            Msg::LoudnessWarmed { track, album } => self.workers.loudness.warmed(track, album),
+            msg @ (Msg::AutomaticRescan
+            | Msg::LoudnessRetryScan(_)
+            | Msg::ScanRoots { .. }
+            | Msg::VerifyScan { .. }
+            | Msg::RetryScan { .. }
+            | Msg::EnsureRootScan { .. })
+                if self.requests.backup.is_some() =>
+            {
+                self.requests.deferred_scans.push(msg);
+            }
+            Msg::AutomaticRescan => self.workers.loudness.rescan(),
+            Msg::LoudnessRetryScan(roots) => {
+                if let Err(error) = self.start_scan_scoped(None, Some(roots)) {
+                    self.workers.loudness.scan_finished();
+                    self.note(&error);
+                }
             }
             Msg::ScanRoots { roots, reply } => {
                 let result = roots
@@ -812,6 +871,7 @@ impl Actor {
 mod tests;
 
 mod agents;
+pub(crate) mod backup;
 mod commands;
 mod confirmations;
 mod convert;
@@ -821,6 +881,7 @@ mod gain;
 mod idempotency;
 mod jobs;
 mod limits;
+mod loudness;
 mod output;
 mod output_settings;
 mod persistence;
@@ -835,6 +896,7 @@ use agents::manages_permissions;
 use confirmations::Held;
 use convert::{convert_signal_path, engine_error, engine_failure_code, unix_ms};
 use dispatch::Flow;
+use gain::GainChangeReason;
 use idempotency::{IdempotencyCache, IdempotencyKey, command_fingerprint, key_reused};
 use jobs::Job;
 use output::RebuildResult;

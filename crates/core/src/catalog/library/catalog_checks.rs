@@ -1,6 +1,10 @@
 use super::*;
 
 impl CatalogChecks for Library {
+    fn sort_index_and_works(&self) -> bool {
+        true
+    }
+
     fn storage_write_capabilities(&self) -> mpmp_storage::WriteCapabilities {
         Library::storage_write_capabilities(self)
     }
@@ -10,6 +14,21 @@ impl CatalogChecks for Library {
     }
 
     fn is_noop(&self, command: &Command) -> bool {
+        if let Command::SetAlbumWorkGrouping { album, mode } = command {
+            return self
+                .album_work_grouping(&mpmp_library::AlbumKey(album.clone()))
+                .ok()
+                .flatten()
+                .is_some_and(|current| {
+                    use crate::contract::WorkGrouping;
+                    matches!(
+                        (current, mode),
+                        (mpmp_library::WorkGrouping::Auto, WorkGrouping::Auto)
+                            | (mpmp_library::WorkGrouping::On, WorkGrouping::On)
+                            | (mpmp_library::WorkGrouping::Off, WorkGrouping::Off)
+                    )
+                });
+        }
         if let Command::EditCover { tracks, .. } = command {
             return tracks.is_empty();
         }
@@ -32,18 +51,28 @@ impl CatalogChecks for Library {
             return false;
         };
         // Roots are stored canonicalised; an active one with the same path means no change.
-        let Ok(canonical) = std::fs::canonicalize(path) else {
-            return false;
-        };
-        self.roots().is_ok_and(|roots| {
-            roots
-                .iter()
-                .any(|r| std::fs::canonicalize(&r.path).is_ok_and(|p| p == canonical))
-        })
+        self.has_root_at(Path::new(path)).unwrap_or(false)
     }
 
     fn precheck(&self, command: &Command) -> Result<(), ContractError> {
         match command {
+            Command::SetAlbumWorkGrouping { album, mode } => {
+                if *mode == crate::contract::WorkGrouping::Unknown {
+                    return Err(ContractError::unknown_variant("work grouping mode")
+                        .with_field("command.mode"));
+                }
+                if self
+                    .album_work_grouping(&mpmp_library::AlbumKey(album.clone()))
+                    .map_err(library_error)?
+                    .is_none()
+                {
+                    return Err(ContractError::not_found(
+                        ErrorCode::AlbumNotFound,
+                        "unknown album",
+                    )
+                    .with_field("command.album"));
+                }
+            }
             Command::ReleaseRoot { root } | Command::ResumeRoot { root } => {
                 self.check_root_access(*root)?;
             }
@@ -58,10 +87,8 @@ impl CatalogChecks for Library {
                 }
             }
             Command::AddRoot { path } => {
-                if !Path::new(path).is_dir() {
-                    return Err(library_error(LibraryError::NotADirectory(path.into()))
-                        .with_field("command.path"));
-                }
+                self.check_root_directory(Path::new(path))
+                    .map_err(|err| library_error(err).with_field("command.path"))?;
             }
             Command::ImportM3u { path, .. } => match std::fs::metadata(path) {
                 Err(_) => {

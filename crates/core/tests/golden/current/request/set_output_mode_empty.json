@@ -1,5 +1,5 @@
 {
-  "request_id": 67,
+  "request_id": 68,
   "idempotency_key": null,
   "command": {
     "type": "set_output_mode"

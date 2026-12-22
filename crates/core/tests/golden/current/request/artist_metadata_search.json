@@ -1,0 +1,20 @@
+{
+  "request_id": 113,
+  "idempotency_key": null,
+  "command": {
+    "type": "lookup_metadata",
+    "target": {
+      "type": "artist_image",
+      "view": "person",
+      "name": "Miren Dalen"
+    },
+    "action": {
+      "type": "search",
+      "provider": "theaudiodb",
+      "terms": {
+        "type": "artist",
+        "name": "Miren Dalen"
+      }
+    }
+  }
+}

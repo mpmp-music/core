@@ -71,6 +71,21 @@ fn is_diacritic(c: char) -> bool {
 /// Shortest term the FTS5 trigram tokenizer can match; shorter terms fall back to `LIKE`.
 pub(crate) const TRIGRAM_MIN_CHARS: usize = 3;
 
+impl crate::SearchFields {
+    pub(crate) fn track_columns(self) -> &'static [&'static str] {
+        match self {
+            Self::All => &[
+                "title_norm",
+                "artist_norm",
+                "album_norm",
+                "album_artist_norm",
+                "genre_norm",
+            ],
+            Self::Names => &["title_norm", "artist_norm"],
+        }
+    }
+}
+
 /// A search query split into terms that every result must contain (AND semantics).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SearchQuery {
@@ -126,6 +141,13 @@ impl SearchQuery {
             body
         } else {
             format!("{{{}}} : ({body})", columns.join(" "))
+        })
+    }
+
+    pub(crate) fn track_fts_expression(&self, fields: crate::SearchFields) -> Option<String> {
+        self.fts_expression(match fields {
+            crate::SearchFields::All => &[],
+            crate::SearchFields::Names => fields.track_columns(),
         })
     }
 }

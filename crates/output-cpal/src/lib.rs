@@ -17,8 +17,10 @@ mod windows;
 use windows::activation as windows_fallback;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device, ErrorKind, SampleFormat, StreamConfig};
@@ -26,7 +28,8 @@ use crossbeam_channel::{Sender, bounded};
 use mpmp_engine::output::{
     CapabilityQuery, DeviceDiscovery, DeviceId, DeviceInfo, DiscoveredDevices, OutputBackend,
     OutputCaps, OutputError, OutputEvent, OutputEventSink, OutputIdentity, OutputStream,
-    RenderInfo, Renderer, SampleBufMut, SampleType, ShareMode, StreamFormat, StreamRequest,
+    RenderInfo, Renderer, SampleBufMut, SampleType, ShareMode, StreamFormat, StreamLatency,
+    StreamRequest,
 };
 
 pub struct CpalBackend {
@@ -136,7 +139,27 @@ fn event_for_macos(kind: cpal::ErrorKind, monitored: bool) -> Option<OutputEvent
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+fn event_for_android(kind: ErrorKind, follows_default: bool) -> Option<OutputEvent> {
+    // AAudio can disconnect the stream on a route change. Android's noisy
+    // broadcast and device callbacks own the physical-disconnect decision.
+    if follows_default
+        && matches!(
+            kind,
+            ErrorKind::DeviceNotAvailable | ErrorKind::DeviceChanged
+        )
+    {
+        Some(OutputEvent::DefaultStreamInvalidated)
+    } else {
+        event_for(kind)
+    }
+}
+
 impl OutputBackend for CpalBackend {
+    fn controls_stream_transport(&self) -> bool {
+        cfg!(target_os = "android")
+    }
+
     fn commit_discovery(&mut self, result: DiscoveredDevices) {
         if let Some(handles) = result
             .handles
@@ -330,6 +353,10 @@ impl OutputBackend for CpalBackend {
                 identity,
                 renderer,
                 request.events,
+                #[cfg(target_os = "android")]
+                request.start_paused,
+                #[cfg(target_os = "android")]
+                request.device.is_none(),
                 #[cfg(target_os = "macos")]
                 self.monitor
                     .as_ref()
@@ -409,11 +436,13 @@ fn spawn_output(
     identity: OutputIdentity,
     renderer: Box<dyn Renderer>,
     events: OutputEventSink,
+    #[cfg(target_os = "android")] start_paused: bool,
+    #[cfg(target_os = "android")] follows_default: bool,
     #[cfg(target_os = "macos")] errors: Option<device_events::StreamErrors>,
     #[cfg(target_os = "macos")] stream_id: u64,
 ) -> Result<Box<dyn OutputStream>, OutputError> {
     let (ready_tx, ready_rx) = bounded(1);
-    let (close_tx, close_rx) = bounded::<()>(1);
+    let (commands, commands_rx) = bounded(1);
     let thread = thread::Builder::new()
         .name("cpal-output".into())
         .spawn(move || {
@@ -422,15 +451,28 @@ fn spawn_output(
                 format,
                 renderer,
                 events,
+                #[cfg(target_os = "android")]
+                start_paused,
+                #[cfg(target_os = "android")]
+                follows_default,
                 #[cfg(target_os = "macos")]
                 errors,
                 #[cfg(target_os = "macos")]
                 stream_id,
             ) {
-                Ok(stream) => {
-                    let _ = ready_tx.send(Ok(()));
-                    // Returns on close signal or when the handle is gone.
-                    let _ = close_rx.recv();
+                Ok((stream, latency)) => {
+                    let _ = ready_tx.send(Ok(latency));
+                    #[cfg(not(target_os = "android"))]
+                    let _ = commands_rx.recv();
+                    #[cfg(target_os = "android")]
+                    while let Ok(OutputCommand::SetRunning(running, reply)) = commands_rx.recv() {
+                        let result = if running {
+                            stream.play()
+                        } else {
+                            stream.pause()
+                        };
+                        let _ = reply.send(result.map_err(backend_err));
+                    }
                     #[cfg(target_os = "macos")]
                     let _drop = macos_timing::Timing::start("close", "native_drop", stream_id);
                     drop(stream);
@@ -449,10 +491,11 @@ fn spawn_output(
             .unwrap_or_else(|_| Err(OutputError::Backend("output thread died".into())))
     };
     match started {
-        Ok(()) => Ok(Box::new(CpalStream {
+        Ok(latency) => Ok(Box::new(CpalStream {
             identity,
             format,
-            close: Some(close_tx),
+            latency,
+            commands,
             thread: Some(thread),
             #[cfg(target_os = "macos")]
             stream_id,
@@ -464,15 +507,40 @@ fn spawn_output(
     }
 }
 
-/// Builds and starts a stream on `device`. Runs on the output thread.
+struct CpalLatency {
+    timestamp_ns: Arc<AtomicU64>,
+    buffer_frames: Option<u32>,
+    sample_rate: u32,
+}
+
+impl CpalLatency {
+    fn get(&self) -> Option<StreamLatency> {
+        match self.timestamp_ns.load(Ordering::Relaxed) {
+            0 => self.buffer_frames.map(|frames| StreamLatency {
+                duration: Duration::from_secs_f64(f64::from(frames) / f64::from(self.sample_rate)),
+                estimated: true,
+                buffer_frames: Some(frames),
+            }),
+            ns => Some(StreamLatency {
+                duration: Duration::from_nanos(ns),
+                estimated: false,
+                buffer_frames: self.buffer_frames,
+            }),
+        }
+    }
+}
+
+/// Builds a stream on `device`. Runs on the output thread.
 fn build_stream(
     device: &Device,
     format: StreamFormat,
     mut renderer: Box<dyn Renderer>,
     events: OutputEventSink,
+    #[cfg(target_os = "android")] start_paused: bool,
+    #[cfg(target_os = "android")] follows_default: bool,
     #[cfg(target_os = "macos")] errors: Option<device_events::StreamErrors>,
     #[cfg(target_os = "macos")] stream_id: u64,
-) -> Result<cpal::Stream, OutputError> {
+) -> Result<(cpal::Stream, CpalLatency), OutputError> {
     // `BufferSize::Default` on purpose: Fixed costs power on Android.
     let config = StreamConfig {
         channels: format.channels,
@@ -486,29 +554,46 @@ fn build_stream(
         }
         #[cfg(target_os = "macos")]
         let event = event_for_macos(e.kind(), errors.is_some());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
+        let event = event_for_android(e.kind(), follows_default);
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let event = event_for(e.kind());
         if let Some(event) = event {
             events.report(event);
         }
     };
 
+    let timestamp_ns = Arc::new(AtomicU64::new(0));
     // The data callbacks must not allocate, lock, log or do I/O.
     macro_rules! build {
-        ($variant:ident) => {
+        ($variant:ident) => {{
+            let timestamp_ns = Arc::clone(&timestamp_ns);
+            let mut sampled = false;
             device.build_output_stream(
                 config,
                 move |data, cb_info| {
                     let ts = cb_info.timestamp();
+                    let delay = ts.playback.duration_since(ts.callback);
+                    // AAudio substitutes a second "now" when its hardware timestamp is
+                    // unavailable. Discard its near-zero startup deltas for diagnostics.
+                    let minimum = if cfg!(target_os = "android") {
+                        Duration::from_millis(1)
+                    } else {
+                        Duration::from_nanos(1)
+                    };
+                    if !sampled && (minimum..=Duration::from_secs(2)).contains(&delay) {
+                        timestamp_ns.store(delay.as_nanos() as u64, Ordering::Relaxed);
+                        sampled = true;
+                    }
                     let info = RenderInfo {
-                        playback_delay: Some(ts.playback.duration_since(ts.callback)),
+                        playback_delay: Some(delay),
                     };
                     renderer.render(SampleBufMut::$variant(data), &info);
                 },
                 on_error,
                 None,
             )
-        };
+        }};
     }
     #[cfg(target_os = "macos")]
     let building = macos_timing::Timing::start("open", "build_stream", stream_id);
@@ -522,8 +607,29 @@ fn build_stream(
     drop(building);
     #[cfg(target_os = "macos")]
     let _play = macos_timing::Timing::start("open", "play", stream_id);
-    stream.play().map_err(backend_err)?;
-    Ok(stream)
+    #[cfg(not(target_os = "android"))]
+    let start_paused = false;
+    if !start_paused {
+        stream.play().map_err(backend_err)?;
+    }
+    let buffer_frames = stream
+        .buffer_size()
+        .ok()
+        .filter(|&frames| frames > 0 && frames <= format.sample_rate.saturating_mul(2));
+    Ok((
+        stream,
+        CpalLatency {
+            timestamp_ns,
+            buffer_frames,
+            sample_rate: format.sample_rate,
+        },
+    ))
+}
+
+enum OutputCommand {
+    Close,
+    #[cfg(target_os = "android")]
+    SetRunning(bool, Sender<Result<(), OutputError>>),
 }
 
 /// Handle to the output thread; dropping it closes the stream.
@@ -532,7 +638,8 @@ struct CpalStream {
     #[cfg(target_os = "macos")]
     stream_id: u64,
     format: StreamFormat,
-    close: Option<Sender<()>>,
+    latency: CpalLatency,
+    commands: Sender<OutputCommand>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -543,15 +650,27 @@ impl OutputStream for CpalStream {
     fn format(&self) -> StreamFormat {
         self.format
     }
+    fn latency(&self) -> Option<StreamLatency> {
+        self.latency.get()
+    }
+    #[cfg(target_os = "android")]
+    fn set_running(&mut self, running: bool) -> Result<(), OutputError> {
+        let (reply, result) = bounded(1);
+        let closed = |_| OutputError::Backend("output thread died".into());
+        self.commands
+            .send(OutputCommand::SetRunning(running, reply))
+            .map_err(closed)?;
+        result
+            .recv()
+            .map_err(|_| OutputError::Backend("output thread died".into()))?
+    }
 }
 
 impl Drop for CpalStream {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         let _close = macos_timing::Timing::start("close", "total", self.stream_id);
-        if let Some(tx) = self.close.take() {
-            let _ = tx.send(());
-        }
+        let _ = self.commands.send(OutputCommand::Close);
         if let Some(t) = self.thread.take() {
             #[cfg(target_os = "macos")]
             let _join = macos_timing::Timing::start("close", "join", self.stream_id);
@@ -608,6 +727,21 @@ mod tests {
     }
 
     #[test]
+    fn android_default_stream_disconnects_can_follow_the_system_route() {
+        for kind in [ErrorKind::DeviceNotAvailable, ErrorKind::DeviceChanged] {
+            assert_eq!(
+                event_for_android(kind, true),
+                Some(OutputEvent::DefaultStreamInvalidated)
+            );
+            assert_eq!(event_for_android(kind, false), event_for(kind));
+        }
+        assert_eq!(
+            event_for_android(ErrorKind::StreamInvalidated, true),
+            event_for(ErrorKind::StreamInvalidated)
+        );
+    }
+
+    #[test]
     fn stream_handle_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<CpalStream>();
@@ -629,5 +763,33 @@ mod tests {
                 assert_eq!(event_for_macos(kind, true), event_for(kind));
             }
         }
+    }
+
+    #[test]
+    fn latency_prefers_a_timestamp_and_can_be_unknown() {
+        let mut latency = CpalLatency {
+            timestamp_ns: Arc::new(AtomicU64::new(0)),
+            buffer_frames: None,
+            sample_rate: 48_000,
+        };
+        assert_eq!(latency.get(), None);
+        latency.buffer_frames = Some(240);
+        assert_eq!(
+            latency.get(),
+            Some(StreamLatency {
+                duration: Duration::from_millis(5),
+                estimated: true,
+                buffer_frames: Some(240),
+            })
+        );
+        latency.timestamp_ns.store(12_500_000, Ordering::Relaxed);
+        assert_eq!(
+            latency.get(),
+            Some(StreamLatency {
+                duration: Duration::from_micros(12_500),
+                estimated: false,
+                buffer_frames: Some(240),
+            })
+        );
     }
 }

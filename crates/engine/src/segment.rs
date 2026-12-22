@@ -50,129 +50,110 @@ pub(crate) struct SegmentReport {
     pub segment: Segment,
 }
 
-/// Which generations may be played: `lo <= g < keep_below`, or `g >= valid_from`.
-///
-/// All three live in one `AtomicU64` so that updates never tear. Invariant:
-/// `lo <= keep_below <= valid_from`.
-pub(crate) struct FlushWord(AtomicU64);
+/// The worker and renderer race on one word. From low to high it holds
+/// the first uncommitted generation, the full-flush floor, and a version.
+/// During a partial flush the top bit is set and the version is temporarily
+/// the first generation being cancelled. The renderer never waits for it.
+pub(crate) struct FlushWord {
+    state: AtomicU64,
+    // Generations are never reused in one stream. One bit per generation
+    // costs 256 KiB and bounds the callback lookup even after many edits.
+    cancelled: Box<[AtomicU64]>,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FlushState {
+const MASK: u64 = MAX_GENERATION as u64;
+const FLUSHING: u64 = 1 << 63;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FlushState<'a> {
     pub lo: Generation,
-    pub keep_below: Generation,
-    pub valid_from: Generation,
+    word: u64,
+    cancelled: &'a [AtomicU64],
 }
 
-impl FlushState {
+impl FlushState<'_> {
+    fn committed_before(self) -> Generation {
+        (self.word & MASK) as Generation
+    }
+
     pub fn allows(self, g: Generation) -> bool {
-        (self.lo <= g && g < self.keep_below) || g >= self.valid_from
-    }
-
-    fn pack(self) -> u64 {
-        (u64::from(self.lo) << 42) | (u64::from(self.keep_below) << 21) | u64::from(self.valid_from)
-    }
-
-    fn unpack(word: u64) -> Self {
-        let mask = u64::from(MAX_GENERATION);
-        Self {
-            lo: ((word >> 42) & mask) as Generation,
-            keep_below: ((word >> 21) & mask) as Generation,
-            valid_from: (word & mask) as Generation,
-        }
+        g >= self.lo
+            && (self.word & FLUSHING == 0 || u64::from(g) < ((self.word >> 42) & MASK))
+            && self.cancelled[g as usize / 64].load(Ordering::Relaxed) & (1 << (g % 64)) == 0
     }
 }
 
-/// Returned when the renderer has already begun playing the generation a partial flush
-/// wanted to drop (when a partial flush arrives too late).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AlreadyStarted;
 
 impl FlushWord {
     pub fn new() -> Self {
-        Self(AtomicU64::new(
-            FlushState {
-                lo: 0,
-                keep_below: 0,
-                valid_from: 0,
-            }
-            .pack(),
-        ))
+        Self {
+            state: AtomicU64::new(0),
+            cancelled: (0..=MAX_GENERATION / 64)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        }
     }
 
-    pub fn load(&self) -> FlushState {
-        FlushState::unpack(self.0.load(Ordering::Acquire))
+    pub fn load(&self) -> FlushState<'_> {
+        let word = self.state.load(Ordering::Acquire);
+        FlushState {
+            lo: ((word >> 21) & MASK) as Generation,
+            word,
+            cancelled: &self.cancelled,
+        }
     }
 
-    /// Drops everything before `first`; content from `first` on plays.
     pub fn flush_all(&self, first: Generation) {
-        self.0.store(
-            FlushState {
-                lo: first,
-                keep_below: first,
-                valid_from: first,
-            }
-            .pack(),
-            Ordering::Release,
-        );
+        let first = u64::from(first);
+        self.state
+            .store((first << 42) | (first << 21) | first, Ordering::Release);
     }
 
-    /// Drops generations `drop_from..replacement`, keeping what is older (the current
-    /// track) and what comes after (the new next track). Fails if the renderer has
-    /// already committed to `drop_from`.
+    /// The sole producer has not yet published any replacement segments.
+    /// Close the suffix atomically, mark exactly the cancelled generations,
+    /// then reopen it with a new version so an old commit CAS cannot succeed.
     pub fn flush_from(
         &self,
         drop_from: Generation,
         replacement: Generation,
     ) -> Result<(), AlreadyStarted> {
-        let mut word = self.0.load(Ordering::Acquire);
-        loop {
-            let state = FlushState::unpack(word);
-            if state.keep_below > drop_from {
-                return Err(AlreadyStarted);
-            }
-            let next = FlushState {
-                lo: state.lo.min(drop_from),
-                keep_below: drop_from,
-                valid_from: replacement,
-            };
-            match self.0.compare_exchange_weak(
-                word,
-                next.pack(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(actual) => word = actual,
-            }
+        let replace_version = |word, version| (word & ((1 << 42) - 1)) | (u64::from(version) << 42);
+        self.state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                ((word & MASK) <= u64::from(drop_from))
+                    .then(|| replace_version(word, drop_from) | FLUSHING)
+            })
+            .map_err(|_| AlreadyStarted)?;
+        for g in drop_from..replacement {
+            self.cancelled[g as usize / 64].fetch_or(1 << (g % 64), Ordering::Relaxed);
         }
+        // Preserve any older generation committed during the update.
+        let _ = self
+            .state
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |word| {
+                Some(replace_version(word, replacement))
+            });
+        Ok(())
     }
 
-    /// Called by the renderer when it starts on generation `g`. Returns false if `g` was
-    /// flushed; otherwise records the commitment so a later partial flush of `g` fails.
     pub fn commit(&self, g: Generation) -> bool {
-        let mut word = self.0.load(Ordering::Acquire);
         loop {
-            let state = FlushState::unpack(word);
+            let state = self.load();
             if !state.allows(g) {
                 return false;
             }
-            let keep_below = state.keep_below.max((g + 1).min(MAX_GENERATION));
-            let next = FlushState {
-                lo: state.lo.min(g),
-                keep_below,
-                valid_from: state.valid_from.max(keep_below),
-            };
-            if next == state {
+            if g < state.committed_before() {
                 return true;
             }
-            match self.0.compare_exchange_weak(
-                word,
-                next.pack(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => word = actual,
+            let next = (state.word & !MASK) | u64::from((g + 1).min(MAX_GENERATION));
+            if self
+                .state
+                .compare_exchange_weak(state.word, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
             }
         }
     }
@@ -269,6 +250,31 @@ mod tests {
     }
 
     #[test]
+    fn increasing_generations_do_not_revive_cancelled_audio() {
+        let word = FlushWord::new();
+        word.flush_all(2);
+        word.flush_from(3, 4).unwrap();
+        word.flush_from(5, 6).unwrap();
+        assert!(word.commit(2));
+        assert!(!word.commit(3));
+        assert!(!word.commit(5));
+        assert!(word.commit(7));
+    }
+
+    #[test]
+    fn handover_preserves_valid_tail_between_cancellations() {
+        let word = FlushWord::new();
+        word.flush_all(2);
+        assert!(word.commit(2));
+        word.flush_from(3, 4).unwrap();
+        word.flush_from(6, 7).unwrap();
+        assert!(!word.commit(3));
+        assert!(word.commit(5), "the regenerated tail of A was lost");
+        assert!(!word.commit(6));
+        assert!(word.commit(7));
+    }
+
+    #[test]
     fn two_partial_flushes_in_a_row_drop_both_old_nexts() {
         let word = FlushWord::new();
         word.flush_all(5);
@@ -291,7 +297,7 @@ mod tests {
         word.flush_all(3);
         word.flush_from(4, 5).unwrap();
         let state = word.load();
-        assert!(!state.allows(2), "{state:?}");
+        assert!(!state.allows(2));
         assert!(state.allows(3));
         assert!(!state.allows(4));
         assert!(state.allows(5));
@@ -326,10 +332,9 @@ mod tests {
         for g in [3, 4, 9, 10] {
             assert!(word.commit(g));
             let s = word.load();
-            assert!(
-                s.lo <= s.keep_below && s.keep_below <= s.valid_from,
-                "{s:?}"
-            );
+            assert_eq!(s.lo, 3);
+            assert_eq!(s.committed_before(), g + 1);
+            assert!((5..9).all(|cancelled| !s.allows(cancelled)));
         }
     }
 

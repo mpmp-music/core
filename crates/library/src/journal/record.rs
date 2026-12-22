@@ -150,6 +150,16 @@ fn operation_details(
                 tx.query_row("SELECT path FROM roots WHERE id=?1", [id.0], |r| r.get(0))?;
             Some(json!({"type":"root","root":id.0,"path":path}))
         }
+        Inverse::AlbumWorkGrouping(id, _) => Some(tx.query_row(
+            "SELECT album_key, work_grouping FROM album_settings WHERE id=?1",
+            [id],
+            |r| {
+                Ok(
+                    json!({"type":"set_album_work_grouping","album":r.get::<_, String>(0)?,
+                         "mode":r.get::<_, String>(1)?}),
+                )
+            },
+        )?),
         Inverse::Covers(_) => None,
         Inverse::Tags(_) => None, // Filled from the actual key operations by record_tag_edit.
     })

@@ -1,0 +1,13 @@
+{
+  "request_id": 90,
+  "idempotency_key": null,
+  "command": {
+    "type": "move_after_current",
+    "entries": [
+      1792500000007,
+      1792500000004
+    ],
+    "expected_revision": 1792500000019,
+    "expected_current": 1792500000006
+  }
+}

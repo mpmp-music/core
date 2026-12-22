@@ -1,0 +1,14 @@
+{
+  "type": "artist_photo_backlog",
+  "total": 17,
+  "with_picture": 5,
+  "remaining": 4,
+  "needs_choice": 3,
+  "nothing_found": 2,
+  "failed": 1,
+  "excluded": 2,
+  "next": [
+    "Miren Dalen"
+  ],
+  "blocked": null
+}

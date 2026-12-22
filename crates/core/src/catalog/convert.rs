@@ -1,6 +1,7 @@
 //! Conversions between library models and contract models.
 
 use crate::catalog::Recorded;
+use crate::contract::WorkGrouping;
 use crate::contract::{
     self, ActionId, ActionKind, ActionSummary, AlbumSummary, ArtistSummary, CompareOp,
     ContractError, ErrorCode, Field, Filter, GrantId, Origin, PlayContext, QueryResult, RootId,
@@ -20,7 +21,11 @@ pub(crate) fn context_summary(context: &PlayContext) -> String {
     let v = HISTORY_CONTEXT_VERSION;
     let value = match context {
         PlayContext::Album { key } => serde_json::json!({"v": v, "type": "album", "key": key}),
-        PlayContext::Search { text } => {
+        PlayContext::Search {
+            text,
+            fields: Some(fields),
+        } => serde_json::json!({"v": v, "type": "search", "text": text, "fields": fields}),
+        PlayContext::Search { text, fields: None } => {
             serde_json::json!({"v": v, "type": "search", "text": text})
         }
         PlayContext::Tracks { tracks } => {
@@ -111,7 +116,11 @@ pub(crate) fn track_info(row: &mpmp_library::TrackRow) -> TrackInfo {
     TrackInfo {
         id: TrackId(t.id.0),
         title: t.display_title().to_owned(),
-        title_from_file: t.title.is_none(),
+        index_key: t.index_key.clone(),
+        composer: t.composer.clone(),
+        work: t.work.clone(),
+        movement: t.movement.clone(),
+        title_from_file: t.title_from_file(),
         artist: t.artist.clone(),
         artists: t
             .artists
@@ -170,6 +179,12 @@ pub(crate) fn track_info(row: &mpmp_library::TrackRow) -> TrackInfo {
         has_cover: t.has_embedded_art || t.has_folder_art,
         rating: row.rating,
         loved: row.loved,
+        gain_data: match row.gain_data {
+            mpmp_library::GainData::Measured => contract::GainData::Measured,
+            mpmp_library::GainData::Failed => contract::GainData::Failed,
+            mpmp_library::GainData::Tags => contract::GainData::Tags,
+            mpmp_library::GainData::None => contract::GainData::None,
+        },
         play_count: sat_u32(row.play_count),
         skip_count: sat_u32(row.skip_count),
         last_played_at_ms: row.last_played_at,
@@ -201,7 +216,22 @@ pub(super) fn album_summary(a: &mpmp_library::AlbumSummary) -> AlbumSummary {
     AlbumSummary {
         key: a.key.0.clone(),
         title: a.title.clone(),
+        index_key: a.index_key.clone(),
+        work_grouping: match a.work_grouping {
+            mpmp_library::WorkGrouping::Auto => WorkGrouping::Auto,
+            mpmp_library::WorkGrouping::On => WorkGrouping::On,
+            mpmp_library::WorkGrouping::Off => WorkGrouping::Off,
+        },
+        works: a.works,
         artist: a.artist.clone(),
+        artists: a
+            .artists
+            .iter()
+            .map(|p| contract::ArtistRef {
+                key: p.key.clone(),
+                name: p.name.clone(),
+            })
+            .collect(),
         year: a.year,
         track_count: a.track_count,
         disc_count: a.disc_count,
@@ -215,6 +245,7 @@ pub(super) fn artist_summary(a: &mpmp_library::ArtistSummary) -> ArtistSummary {
     ArtistSummary {
         key: a.key.clone(),
         name: a.name.clone(),
+        index_key: a.index_key.clone(),
         album_count: a.album_count,
         track_count: a.track_count,
     }
@@ -235,7 +266,7 @@ pub(super) fn sat_u32(n: u64) -> u32 {
 // Each conversion takes the JSON path of what it converts (from the request's root), for
 // `details.field`.
 
-pub(super) fn track_query(
+pub(crate) fn track_query(
     q: &TrackQuery,
     path: &str,
 ) -> Result<mpmp_library::TrackQuery, ContractError> {
@@ -391,12 +422,13 @@ pub(super) fn contract_value(v: mpmp_library::Value) -> Value {
     }
 }
 
-pub(super) fn lyrics_info(lyrics: mpmp_library::Lyrics) -> contract::Lyrics {
+pub(crate) fn lyrics_info(lyrics: mpmp_library::Lyrics) -> contract::Lyrics {
     use mpmp_library::{LyricsFormat as F, LyricsSource as S};
     contract::Lyrics {
         source: match lyrics.source {
             S::File => contract::LyricsSource::File,
             S::Embedded => contract::LyricsSource::Embedded,
+            S::Provider => contract::LyricsSource::Provider,
         },
         format: match lyrics.format {
             F::Plain => contract::LyricsFormat::Plain,
@@ -408,6 +440,7 @@ pub(super) fn lyrics_info(lyrics: mpmp_library::Lyrics) -> contract::Lyrics {
             .into_iter()
             .map(|line| contract::LyricsLine {
                 start_ms: line.start_ms,
+                end_ms: line.end_ms,
                 text: line.text,
                 words: line
                     .words
@@ -427,7 +460,7 @@ pub(super) fn lyrics_info(lyrics: mpmp_library::Lyrics) -> contract::Lyrics {
 /// Library query → contract query. The two have the same serde shape by design (the
 /// contract keeps its own copy), so going through JSON is exact; a kind the contract
 /// lacks decodes as `Unknown` and is reported.
-pub(super) fn contract_query(q: &mpmp_library::TrackQuery) -> Result<TrackQuery, String> {
+pub(crate) fn contract_query(q: &mpmp_library::TrackQuery) -> Result<TrackQuery, String> {
     let query: TrackQuery = serde_json::to_value(q)
         .and_then(serde_json::from_value)
         .map_err(|e| format!("query not expressible in this API version: {e}"))?;
@@ -466,6 +499,19 @@ pub(super) fn artist_view_value(
         contract::ArtistView::Person => Ok(mpmp_library::ArtistView::Person),
         contract::ArtistView::Unknown => {
             Err(ContractError::unknown_variant("artist view").with_field(path))
+        }
+    }
+}
+
+pub(super) fn search_fields_value(
+    fields: Option<contract::SearchFields>,
+    path: &str,
+) -> Result<mpmp_library::SearchFields, ContractError> {
+    match fields.unwrap_or_default() {
+        contract::SearchFields::All => Ok(mpmp_library::SearchFields::All),
+        contract::SearchFields::Names => Ok(mpmp_library::SearchFields::Names),
+        contract::SearchFields::Unknown => {
+            Err(ContractError::unknown_variant("search fields").with_field(path))
         }
     }
 }

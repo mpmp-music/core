@@ -15,7 +15,8 @@ const MIN_SUMMARY: usize = 30;
 const MAX_SUMMARY: usize = 160;
 
 /// The queries the adapter never runs for an agent (`contract_query` refuses them).
-pub(crate) const REFUSED_QUERIES: [&str; 2] = ["agents", "permissions"];
+pub(crate) const REFUSED_QUERIES: [&str; 4] =
+    ["agents", "permissions", "safety_backups", "pending_restore"];
 
 fn schema() -> &'static Value {
     static SCHEMA: OnceLock<Value> = OnceLock::new();

@@ -110,6 +110,7 @@ mod tests {
     ) -> SourceFormat {
         SourceFormat {
             codec,
+            decoder: "symphonia",
             lossless,
             sample_rate: rate,
             channels,

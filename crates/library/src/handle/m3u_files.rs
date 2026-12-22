@@ -132,6 +132,12 @@ impl Library {
         record_new: bool,
         meta: ActionMeta<'_>,
     ) -> Result<Done<bool>> {
+        if !self.inner.storage.files.allows_local_exports() {
+            return Err(mpmp_storage::StorageError::Unsupported {
+                operation: mpmp_storage::Operation::DurableReplace,
+            }
+            .into());
+        }
         let _access = self.path_leases(path)?;
         if m3u::kind(path).is_none() {
             return Err(not_m3u(path));

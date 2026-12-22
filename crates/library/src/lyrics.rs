@@ -14,6 +14,7 @@ pub enum LyricsSource {
     File,
     /// The track's own tags.
     Embedded,
+    Provider,
 }
 
 /// What the text looked like.
@@ -43,6 +44,9 @@ pub struct Lyrics {
 pub struct LyricsLine {
     /// Milliseconds from the start of the track, `[offset:]` applied; `None` for `Plain`.
     pub start_ms: Option<u64>,
+    /// Explicit closing timestamp, in the same time base as start_ms. Omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
     /// Without timestamps; for word-timed lines the words put together.
     pub text: String,
     /// Word timing; empty when the line has none.
@@ -69,14 +73,89 @@ const MAX_LINE_BYTES: usize = 8 << 20;
 /// linear on input like `[[[[[[`.
 const MAX_TAG_LEN: usize = 40;
 
+/// Cumulative expansion budget for a single online lookup, including
+/// successive search responses. Local files use the existing lenient reader.
+#[derive(Clone, Copy, Default)]
+pub struct LyricsBudget {
+    lines: usize,
+    words: usize,
+    bytes: usize,
+}
+
+impl LyricsBudget {
+    pub const MAX_WORDS: usize = 16_384;
+    const MAX_LINES: usize = 4096;
+    const MAX_BYTES: usize = 4 << 20;
+
+    // Precharge before parsing word strings or cloning a repeated line.
+    // Include Vec growth, independent string allocations and both the
+    // concatenated line and its pieces. Translations count before merging.
+    fn charge(&mut self, rest: &str, copies: usize) -> Option<()> {
+        let mut words = 0;
+        if copies > 0 {
+            for (at, _) in rest.match_indices('<') {
+                if let Some((_, len)) = marker(&rest[at..]) {
+                    if at + len == rest.len() {
+                        break;
+                    }
+                    if words == 0 && !rest[..at].trim().is_empty() {
+                        words += 1;
+                    }
+                    words += 1;
+                    if words > 256 {
+                        return None;
+                    }
+                }
+            }
+        }
+        let copies = copies.max(1);
+        self.lines += copies;
+        self.words += words * copies;
+        self.bytes = self
+            .bytes
+            .checked_add((192 + words * 80 + rest.len() * 2).checked_mul(copies)?)?;
+        (self.lines <= Self::MAX_LINES
+            && self.words <= Self::MAX_WORDS
+            && self.bytes <= Self::MAX_BYTES)
+            .then_some(())
+    }
+
+    /// Reject a whole oversized item, leaving room for a fallback or sibling.
+    pub fn parse(&mut self, raw: &str) -> Option<Lyrics> {
+        if raw.len() > find::MAX_LYRICS_BYTES || !valid_provider_timestamps(raw) {
+            return None;
+        }
+        let mut item = Self {
+            bytes: raw.len(),
+            ..Self::default()
+        };
+        let lyrics = parse_inner(raw, LyricsSource::Provider, Some((&mut item, self)))?;
+        if !lyrics.lines.iter().any(|line| !line.text.trim().is_empty()) {
+            return None;
+        }
+        self.lines += item.lines;
+        self.words += item.words;
+        self.bytes += item.bytes;
+        Some(lyrics)
+    }
+}
+
 /// Parses `raw`. `None` when there is nothing to show: empty text, or only metadata tags.
 pub fn parse(raw: &str, source: LyricsSource) -> Option<Lyrics> {
+    parse_inner(raw, source, None)
+}
+
+fn parse_inner(
+    raw: &str,
+    source: LyricsSource,
+    mut budget: Option<(&mut LyricsBudget, &LyricsBudget)>,
+) -> Option<Lyrics> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut offset = None;
     let mut entries = Vec::new();
     let mut texts = Vec::new();
     for line in raw.lines() {
-        let (tags, rest) = leading_tags(line);
+        let (tags, rest) = leading_tags(line, budget.is_some())?;
         for tag in &tags {
             if let Tag::Offset(value) = tag
                 && offset.is_none()
@@ -92,6 +171,15 @@ pub fn parse(raw: &str, source: LyricsSource) -> Option<Lyrics> {
                 && !times.contains(ms)
             {
                 times.push(*ms);
+            }
+        }
+        if let Some((item, batch)) = &mut budget {
+            item.charge(rest, times.len())?;
+            if item.lines + batch.lines > 16_384
+                || item.words + batch.words > 65_536
+                || item.bytes + batch.bytes > 12 << 20
+            {
+                return None;
             }
         }
         if times.is_empty() {
@@ -130,6 +218,7 @@ fn plain_lines(texts: &[&str]) -> Vec<LyricsLine> {
         .iter()
         .map(|text| LyricsLine {
             start_ms: None,
+            end_ms: None,
             text: (*text).to_owned(),
             words: Vec::new(),
             translation: None,
@@ -181,6 +270,10 @@ fn timed_lines(entries: &[(Vec<u64>, &str)], offset: i64) -> (LyricsFormat, Vec<
         enhanced |= !line.words.is_empty();
         lines.push(LyricsLine {
             start_ms: Some(shifted(time)),
+            end_ms: line
+                .end
+                .filter(|&end| end >= time && line.words.iter().all(|(t, _)| *t <= end))
+                .map(shifted),
             text: line.text,
             words: line
                 .words
@@ -204,6 +297,7 @@ fn timed_lines(entries: &[(Vec<u64>, &str)], offset: i64) -> (LyricsFormat, Vec<
 /// A timed line's text with its word timestamps (as written, before the offset).
 #[derive(Clone)]
 struct Line {
+    end: Option<u64>,
     text: String,
     words: Vec<(u64, String)>,
 }
@@ -237,9 +331,14 @@ impl Line {
                 }
             }
         }
-        flush(&mut head, &mut words, current, &mut text);
+        // An empty final marker closes the preceding text, without adding a word.
+        let end = current.filter(|_| text.trim().is_empty());
+        if end.is_none() {
+            flush(&mut head, &mut words, current, &mut text);
+        }
         if words.is_empty() {
             return Line {
+                end,
                 text: head.trim().to_owned(),
                 words,
             };
@@ -258,7 +357,7 @@ impl Line {
         }
         words.retain(|(_, text)| !text.is_empty());
         let text = words.iter().map(|(_, w)| w.as_str()).collect();
-        Line { text, words }
+        Line { end, text, words }
     }
 }
 
@@ -294,7 +393,7 @@ enum Tag {
 
 /// The tags at the start of `line` (`[00:12.00][ti:Song]`, spaces between them allowed)
 /// and what follows them.
-fn leading_tags(line: &str) -> (Vec<Tag>, &str) {
+fn leading_tags(line: &str, online: bool) -> Option<(Vec<Tag>, &str)> {
     let mut tags = Vec::new();
     let mut rest = line;
     loop {
@@ -325,15 +424,45 @@ fn leading_tags(line: &str) -> (Vec<Tag>, &str) {
         } else {
             break;
         };
+        if online && tags.len() >= MAX_STAMPS_PER_LINE {
+            return None;
+        }
         tags.push(tag);
         rest = &inner_start[end + 1..];
     }
-    (tags, rest)
+    Some((tags, rest))
+}
+
+/// Online results must not silently lose a malformed line or word while
+/// retaining the rest of the timestamps. Keep local parsing lenient.
+pub(crate) fn valid_provider_timestamps(raw: &str) -> bool {
+    raw.lines().all(|line| {
+        line.match_indices(['[', '<']).all(|(at, opener)| {
+            let rest = &line[at + 1..];
+            let end = if opener == "[" { b']' } else { b'>' };
+            let bytes = rest.as_bytes();
+            let tag = &bytes[..bytes.len().min(MAX_TAG_LEN)];
+            let close = tag.iter().position(|&b| b == end);
+            let inner = &tag[..close.unwrap_or(tag.len())];
+            // Metadata tags such as [offset:+100] and free text are allowed.
+            if !matches!(inner.first(), Some(b'0'..=b'9' | b'+' | b'-' | b':'))
+                || !inner.contains(&b':')
+                || (opener == "<" && inner.contains(&b'<'))
+            {
+                return true;
+            }
+            close.is_some_and(|n| parse_timestamp(&rest[..n], true).is_some())
+        })
+    })
 }
 
 /// `mm:ss`, `mm:ss.xx`, `mm:ss.xxx` or `mm:ss:xx` in ms. The minutes may exceed 59; a
 /// fraction is a decimal fraction of a second (`.5` is 500 ms, `.05` is 50 ms).
 fn timestamp(s: &str) -> Option<u64> {
+    parse_timestamp(s, false)
+}
+
+fn parse_timestamp(s: &str, strict: bool) -> Option<u64> {
     let (minutes, rest) = s.split_once(':')?;
     let (seconds, fraction) = match rest.split_once(['.', ':']) {
         Some((seconds, fraction)) => (seconds, Some(fraction)),
@@ -345,7 +474,13 @@ fn timestamp(s: &str) -> Option<u64> {
             .flatten()
     };
     let minutes = digits(minutes, 5)?;
+    if strict && seconds.len() != 2 {
+        return None;
+    }
     let seconds = digits(seconds, 2)?;
+    if strict && seconds >= 60 {
+        return None;
+    }
     let millis = match fraction {
         None => 0,
         Some(f) => {
@@ -361,6 +496,36 @@ fn timestamp(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn online_limits_precede_expansion_and_leave_local_rules_alone() {
+        let stamps: String = (0..256).map(|i| format!("[{i:02}:01]")).collect();
+        let mut batch = LyricsBudget::default();
+        for body in [
+            "day\n".repeat(4097),
+            format!("{stamps}day\n").repeat(17),
+            format!("[00:01]{}", "<00:01>x".repeat(257)),
+            format!("{stamps}{}", "<00:01>x".repeat(256)),
+            format!("{stamps}{}", "z".repeat(10_000)),
+        ] {
+            assert!(batch.parse(&body).is_none());
+            assert!(parse(&body, LyricsSource::File).is_some());
+        }
+        assert_eq!(batch.lines, 0);
+        assert!(batch.parse("safe").is_some());
+    }
+
+    #[test]
+    fn a_candidate_batch_shares_line_word_and_allocation_limits() {
+        let words = format!("[00:01]{}\n", "<00:01>x".repeat(256)).repeat(64);
+        for body in ["day\n".repeat(4096), words, "x".repeat(950_000)] {
+            let mut batch = LyricsBudget::default();
+            for _ in 0..4 {
+                assert!(batch.parse(&body).is_some());
+            }
+            assert!(batch.parse(&body).is_none());
+        }
+    }
+
     fn parsed(text: &str) -> Lyrics {
         parse(text, LyricsSource::File).expect("lyrics")
     }
@@ -371,6 +536,27 @@ mod tests {
 
     fn times(lyrics: &Lyrics) -> Vec<Option<u64>> {
         lyrics.lines.iter().map(|l| l.start_ms).collect()
+    }
+
+    #[test]
+    fn closing_marker_sets_an_explicit_end_without_a_phantom_word() {
+        let l = parsed(
+            "[offset:+200]\n[00:01]<00:01>white <00:02>cloud<00:03.125>  \n[00:04]sky<00:05>\n[00:06]plain\n[00:07]<00:08>rain<00:07.5>",
+        );
+        assert_eq!(l.lines[0].end_ms, Some(2925));
+        assert_eq!(l.lines[0].words.len(), 2);
+        assert_eq!(l.lines[0].text, "white cloud");
+        assert_eq!(l.lines[1].end_ms, Some(4800));
+        assert!(l.lines[1].words.is_empty());
+        assert_eq!(l.lines[2].end_ms, None);
+        assert_eq!(l.lines[3].end_ms, None);
+        let full = format!("[00:01]{}<00:02>", "<00:01>x".repeat(256));
+        assert_eq!(
+            LyricsBudget::default().parse(&full).unwrap().lines[0]
+                .words
+                .len(),
+            256
+        );
     }
 
     #[test]

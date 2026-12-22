@@ -1,6 +1,7 @@
 //! The only development transition: verified v13 -> published 1, two header fields.
 use super::{
-    APPLICATION_ID, LATEST_VERSION, SCHEMA_SHA256,
+    APPLICATION_ID, LATEST_VERSION, SCHEMA_SHA256, V2_SHA256, V3_SHA256, V4_SHA256, V5_SHA256,
+    V6_SHA256,
     fingerprint::{self, Data},
     v1,
 };
@@ -34,6 +35,12 @@ fn early(detail: impl std::fmt::Display) -> LibraryError {
 enum State {
     Empty,
     Published,
+    PublishedV2,
+    PublishedV3,
+    PublishedV4,
+    PublishedV5,
+    PublishedV6,
+    Current,
     Development,
 }
 
@@ -69,7 +76,9 @@ fn recognize(conn: &Connection) -> Result<State> {
     {
         return Ok(State::Empty);
     }
-    if !((version == 13 && app == 0) || (version == 1 && app == APPLICATION_ID)) {
+    if !((version == 13 && app == 0)
+        || ((1..=LATEST_VERSION).contains(&version) && app == APPLICATION_ID))
+    {
         return Err(if version == 13 {
             early(format!("unexpected application_id={app}"))
         } else {
@@ -78,7 +87,7 @@ fn recognize(conn: &Connection) -> Result<State> {
             ))
         });
     }
-    validate(conn, version == 13).map_err(|error| {
+    validate(conn, version == 13, if version == 13 { 1 } else { version }).map_err(|error| {
         if version == 13 && !error.is_damaged() && !recovery_required(&error) {
             early(error)
         } else {
@@ -87,12 +96,24 @@ fn recognize(conn: &Connection) -> Result<State> {
     })?;
     Ok(if version == 13 {
         State::Development
+    } else if version == LATEST_VERSION {
+        State::Current
+    } else if version == 6 {
+        State::PublishedV6
+    } else if version == 5 {
+        State::PublishedV5
+    } else if version == 4 {
+        State::PublishedV4
+    } else if version == 3 {
+        State::PublishedV3
+    } else if version == 2 {
+        State::PublishedV2
     } else {
         State::Published
     })
 }
 
-fn validate(conn: &Connection, development: bool) -> Result<()> {
+fn validate(conn: &Connection, development: bool, version: i64) -> Result<()> {
     let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if check != "ok" {
         return Err(LibraryError::Db(rusqlite::Error::SqliteFailure(
@@ -101,10 +122,37 @@ fn validate(conn: &Connection, development: bool) -> Result<()> {
         )));
     }
     let actual = fingerprint::schema(conn)?;
-    if actual != SCHEMA_SHA256 {
+    let expected_hash = match version {
+        7 => super::V7_SHA256,
+        6 => V6_SHA256,
+        5 => V5_SHA256,
+        4 => V4_SHA256,
+        3 => V3_SHA256,
+        2 => V2_SHA256,
+        _ => SCHEMA_SHA256,
+    };
+    if actual != expected_hash {
         // Include exact object differences, not just an opaque hash mismatch.
         let baseline = with_busy_timeout(Connection::open_in_memory())?;
         baseline.execute_batch(&v1())?;
+        if version >= 2 {
+            super::v2_ddl(&baseline)?;
+        }
+        if version >= 3 {
+            super::v3_ddl(&baseline)?;
+        }
+        if version >= 4 {
+            super::v4_ddl(&baseline)?;
+        }
+        if version >= 5 {
+            super::v5_ddl(&baseline)?;
+        }
+        if version >= 6 {
+            super::v6_ddl(&baseline)?;
+        }
+        if version >= 7 {
+            super::v7_ddl(&baseline)?;
+        }
         let objects = |c: &Connection| -> Result<std::collections::BTreeSet<(String, String)>> {
             const OBJECTS: &str = concat!(
                 "SELECT name,coalesce(sql,'NULL') FROM sqlite_schema ",
@@ -138,7 +186,7 @@ fn validate(conn: &Connection, development: bool) -> Result<()> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let expected = [
+    let mut expected = vec![
         (
             "index",
             "sqlite_autoindex_album_loudness_1",
@@ -151,8 +199,21 @@ fn validate(conn: &Connection, development: bool) -> Result<()> {
         ),
         ("index", "sqlite_autoindex_roots_1", "roots"),
         ("index", "sqlite_autoindex_track_artists_2", "track_artists"),
-    ]
-    .map(|(kind, name, table)| (kind.to_owned(), name.to_owned(), table.to_owned()));
+    ];
+    if version >= 2 {
+        expected.insert(
+            1,
+            (
+                "index",
+                "sqlite_autoindex_album_settings_1",
+                "album_settings",
+            ),
+        );
+    }
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|(kind, name, table)| (kind.to_owned(), name.to_owned(), table.to_owned()))
+        .collect();
     if automatic != expected {
         return Err(refused(format!(
             "unknown or changed automatic schema objects: {automatic:?}"
@@ -294,6 +355,23 @@ pub(crate) fn prepare(
     storage: &StorageBackends,
     allow: bool,
 ) -> Result<(Guard, bool)> {
+    prepare_version(path, storage, allow, false)
+}
+
+pub(crate) fn prepare_latest(
+    path: &Path,
+    storage: &StorageBackends,
+    allow: bool,
+) -> Result<(Guard, bool)> {
+    prepare_version(path, storage, allow, true)
+}
+
+fn prepare_version(
+    path: &Path,
+    storage: &StorageBackends,
+    allow: bool,
+    latest: bool,
+) -> Result<(Guard, bool)> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -363,7 +441,7 @@ pub(crate) fn prepare(
             "开发版 v13 需要允许重标；数据库未修改，未创建备份。 Development v13 requires schema reset; reopen with --allow-migrate after stopping the player. No backup or database changes were made.",
         ));
     }
-    if state != State::Published {
+    if matches!(state, State::Development | State::Empty) {
         if state == State::Development {
             exclusive(&guard)?;
             // Snapshot only on the reset path. Never open a raw database File: on
@@ -379,7 +457,7 @@ pub(crate) fn prepare(
             return Err(refused("database changed during recognition"));
         }
         if state == State::Empty {
-            initialize(&mut conn)?;
+            initialize(&mut conn, latest)?;
         } else {
             reset(&mut conn, storage, &guard)?;
         }
@@ -393,10 +471,97 @@ pub(crate) fn prepare(
         }
     }
     guard.check(storage)?;
-    if allow && state == State::Published {
+    if allow
+        && matches!(
+            state,
+            State::Published
+                | State::PublishedV2
+                | State::PublishedV3
+                | State::PublishedV4
+                | State::PublishedV5
+                | State::PublishedV6
+                | State::Current
+        )
+    {
         recover_notice(&guard, storage)?;
     }
+    if latest
+        && matches!(
+            state,
+            State::Development
+                | State::Published
+                | State::PublishedV2
+                | State::PublishedV3
+                | State::PublishedV4
+                | State::PublishedV5
+                | State::PublishedV6
+        )
+    {
+        if !allow {
+            return Err(refused("Published database requires migration to schema 7"));
+        }
+        upgrade_published(&guard, storage)?;
+    }
     Ok((guard, state == State::Development))
+}
+
+fn upgrade_published(guard: &Guard, storage: &StorageBackends) -> Result<()> {
+    use std::{
+        fs::TryLockError,
+        time::{Duration, Instant},
+    };
+
+    // Concurrent new openers may all have observed schema 1 with shared leases.
+    // Release our lease while competing for the upgrade. A loser can join the
+    // current schema as soon as the winner commits and downgrades.
+    guard.lock.unlock()?;
+    let started = Instant::now();
+    loop {
+        match guard.lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => (),
+            Err(error) => return Err(refused(error)),
+        }
+        match guard.lock.try_lock_shared() {
+            Ok(()) => {
+                if header(&readonly(&guard.path)?)? == (LATEST_VERSION, APPLICATION_ID) {
+                    if probe(&guard.path)? == State::Current {
+                        return Ok(());
+                    }
+                    return Err(refused("database changed after migration"));
+                }
+                guard.lock.unlock()?;
+            }
+            Err(TryLockError::WouldBlock) => (),
+            Err(error) => return Err(refused(error)),
+        }
+        if started.elapsed() >= crate::db::BUSY_TIMEOUT {
+            return Err(refused(
+                "Stop other library writers before migrating to schema 7",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    guard.check(storage)?;
+    let mut conn = with_busy_timeout(Connection::open(&guard.path))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = match recognize(&tx)? {
+        State::Published => 1,
+        State::PublishedV2 => 2,
+        State::PublishedV3 => 3,
+        State::PublishedV4 => 4,
+        State::PublishedV5 => 5,
+        State::PublishedV6 => 6,
+        State::Current => LATEST_VERSION,
+        _ => return Err(refused("database changed before migration")),
+    };
+    upgrade_from(&tx, version)?;
+    guard.check(storage)?;
+    tx.commit()?;
+    guard.lock.unlock()?;
+    // Another opener may have acquired the exclusive lease after this commit.
+    guard.lock.lock_shared()?;
+    Ok(())
 }
 
 fn path_identity(storage: &StorageBackends, path: &Path) -> std::io::Result<FileIdentity> {
@@ -475,6 +640,12 @@ pub(crate) fn inspect(path: &Path) -> Result<&'static str> {
     Ok(match state {
         State::Empty => "empty",
         State::Published => "published schema 1",
+        State::PublishedV2 => "published schema 2",
+        State::PublishedV3 => "published schema 3",
+        State::PublishedV4 => "published schema 4",
+        State::PublishedV5 => "published schema 5",
+        State::PublishedV6 => "published schema 6",
+        State::Current => "published schema 7",
         State::Development => "eligible development v13; schema reset required",
     })
 }
@@ -528,7 +699,29 @@ fn readonly(path: &Path) -> rusqlite::Result<Connection> {
     ))
 }
 
-fn initialize(conn: &mut Connection) -> Result<()> {
+fn upgrade_from(conn: &Connection, version: i64) -> Result<()> {
+    if version < 2 {
+        super::upgrade_to_v2(conn)?;
+    }
+    if version < 3 {
+        super::upgrade_to_v3(conn)?;
+    }
+    if version < 4 {
+        super::upgrade_to_v4(conn)?;
+    }
+    if version < 5 {
+        super::upgrade_to_v5(conn)?;
+    }
+    if version < 6 {
+        super::upgrade_to_v6(conn)?;
+    }
+    if version < 7 {
+        super::upgrade_to_v7(conn)?;
+    }
+    Ok(())
+}
+
+fn initialize(conn: &mut Connection, latest: bool) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if recognize(&tx)? != State::Empty {
         return Err(refused("database is no longer empty"));
@@ -537,16 +730,19 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     phase("initialized_schema", &tx)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     phase("initialized_marker", &tx)?;
-    tx.pragma_update(None, "user_version", LATEST_VERSION)?;
+    tx.pragma_update(None, "user_version", 1)?;
     phase("initialized_version", &tx)?;
-    validate(&tx, true)?;
+    validate(&tx, true, 1)?;
+    if latest {
+        upgrade_from(&tx, 1)?;
+    }
     tx.commit()?;
     Ok(())
 }
 
 #[cfg(all(test, feature = "desktop-fs"))]
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    initialize(conn)
+    initialize(conn, false)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -714,12 +910,10 @@ fn reset(conn: &mut Connection, storage: &StorageBackends, guard: &Guard) -> Res
         phase("transaction_checked", &tx)?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         phase("application_id_written", &tx)?;
-        tx.pragma_update(None, "user_version", LATEST_VERSION)?;
+        tx.pragma_update(None, "user_version", 1)?;
         phase("version_written", &tx)?;
-        validate(&tx, true)?;
-        if header(&tx)? != (LATEST_VERSION, APPLICATION_ID)
-            || fingerprint::data(&tx)? != receipt.data
-        {
+        validate(&tx, true, 1)?;
+        if header(&tx)? != (1, APPLICATION_ID) || fingerprint::data(&tx)? != receipt.data {
             return Err(refused(
                 "pre-commit verification failed; transaction rolled back",
             ));
@@ -809,7 +1003,16 @@ fn recover_notice(guard: &Guard, storage: &StorageBackends) -> Result<()> {
             return Err(refused("pending receipt database identity/schema mismatch"));
         }
         let current = readonly(&guard.path)?;
-        if recognize(&current)? != State::Published {
+        if !matches!(
+            recognize(&current)?,
+            State::Published
+                | State::PublishedV2
+                | State::PublishedV3
+                | State::PublishedV4
+                | State::PublishedV5
+                | State::PublishedV6
+                | State::Current
+        ) {
             return Ok(());
         }
         let backup = readonly(&receipt.backup)?;

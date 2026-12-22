@@ -191,6 +191,11 @@ currently uses at most 32 probes; syntax message text currently comes from serde
     explicit selection, edits, undo and natural advancement. Queue revision protects
     edits only: events with the same revision must still be applied. Subscribe from
     a snapshot (and replace it on Resync), then merge QueueChanged.queue.
+    `MoveAfterCurrent` guards both the queue revision and current queue entry.
+    It moves the selected entries in their queue order as one undoable edit.
+    It ignores duplicate IDs and the anchor. A missing selected entry rejects the
+    edit with `not_found` / `entry_not_found` and lists the missing IDs.
+    No current queue entry gives `invalid` / `nothing_playing`.
 12. **Who may do what.** Each command has a risk tier (`x-risk`: `control`, `write`,
     `destructive`, and `file_write` for rewriting the user's files in a way
     that is recorded and can be undone, `EditTags`; more tiers may come) and
@@ -451,13 +456,87 @@ currently uses at most 32 probes; syntax message text currently comes from serde
     The host accepts direct results up to at least 2 MiB and larger results through
     chunk transport, with a read-cache byte budget of at least 32 MiB (see 23).
 
-18. **Automatic loudness only.** Manual `ScanLoudness`, `ClearLoudness` and
-    `CancelLoudnessScan` existed only during unfrozen development and are
-    absent from the API 1.0 baseline; their wire names are
-    unknown commands (`unsupported` / `unknown_command`). No manual job ownership or
-    cancellation interface remains. `automatic_loudness` and its background work,
-    cached `Loudness` query, `TracksChanged`, and automatic `loudness_scan` job
-    progress/report events remain. The old `loudness_scan` feature is not advertised.
+18. **Loudness measurement.** The API 1.2 loudness features add the persisted
+    `Snapshot.audio.loudness_policy`, the persistent manual queue, and checkpoint
+    information on `Loudness`. The legacy `scan_loudness`, `clear_loudness` and
+    `cancel_loudness_scan` names continue to return `unknown_command`. Import work
+    enters the manual queue. Smart work is invisible to `LoudnessStatus` and emits
+    no job or queue progress. Track rows expose `gain_data` for their scanned file version.
+    A complete measurement takes precedence over complete track and album ReplayGain tags.
+    Partial progress alone reports `none`. A scheduled file failure reports `failed`
+    for that version, even if a checkpoint or tags exist. Playback can still use tags.
+    `LoudnessStatus.failed` counts those tracks separately. `failures` gives the first
+    1000 track IDs and error codes in track ID order. Optional `detail` is a
+    path-free diagnostic of at most 200 UTF-8 bytes. Optional `failed_at_ms`
+    uses Unix milliseconds. Both are null for legacy failures. The `retry_failed` scope
+    selects all still-failed available versions in the enqueue transaction, including
+    rows beyond the display limit. A changed version or explicit track or album
+    enqueue also allows another attempt. Retrying a failed track drops its checkpoint.
+    The failure stays in `failed` until a new outcome replaces it. An outstanding
+    retry in an unpaused manual queue sets `retrying`. Clear and Pause preserve
+    previous outcomes. Bulk scans skip failures. Smart and import scans may
+    retry legacy decode errors until the new analyser records an outcome.
+    The upgrade request survives disabling automatic scans and is checked
+    when import scanning is enabled.
+    Measurements with skipped, repaired or remixed audio set `analysis_incomplete`
+    and count as measured. Unknown speaker weights use the stereo playback mix.
+    Mono/stereo switches retain native channel powers before playback mixing.
+    After a reader error or skipped packets, acceptance requires at least
+    90% of the known frame count, or 30 seconds if the duration is unknown.
+    For skipped packets with no track length, the decoder can estimate total
+    frames from measured frames and lost packet durations. Neither read
+    interruptions nor dropped packets can produce a cached full waveform.
+    After a resumed decode fails, core retries from the
+    beginning before recording a verified media error. A CUE without a sample
+    rate is also a version-specific failure. The scheduler reconciles the full
+    queue against the database on periodic checks, retries and changes to queue
+    inputs, including existing imports when automatic scanning is disabled.
+    Between checks, it settles completed entries by key in the database and
+    reuses the ordered candidates for progress. A waiting lane reports a reason and
+    `next_check_at_ms` in Unix milliseconds. The next check is due within 60
+    seconds or sooner for an earlier retry. Five transient attempts on the
+    same queued version, including unreliable
+    metadata or repeated version conflicts, remove that entry and increment
+    `manual.deferred`. This batch count survives completion until Clear or
+    a fresh batch. The version remains eligible for future scans. The queue
+    stores the transient budget and retry deadline across restarts. Database
+    errors use separate recovery timers. Smart scans and warming have
+    independent backoff from the manual queue. Together they can request one
+    rescan per track version and at most two per rolling hour per library,
+    scoped to the affected roots. These limits also survive restarts. A released root waits for
+    access. The scheduler rechecks unconfirmed grants independently of playback,
+    starting at 60 seconds and doubling up to 15 minutes. A positive check
+    lifts only the provisional barrier. Explicit releases require host resumption.
+    A lost or unconfirmed grant consumes no manual attempts. Regrant triggers
+    a rescan, with bounded retries if it fails.
+    Cancellation, access loss, interrupted reads and live version conflicts do
+    not record failures. Losing a SAF grant retains queued work and checkpoints.
+    `batch_pending` counts tracks eligible for the host's `all_pending` policy.
+    `outside_queue` counts those eligible tracks absent from the manual queue.
+    Measurement completion, recorded failures, explicit retries, scan invalidation and tag edits
+    publish `TracksChanged` for affected rows. `LoudnessNeeded` checks whether any
+    row in the selected list reports `none` and returns false for an empty list.
+    Clients can run it again after track, queue, playlist, or library change events. The current playback instance retains
+    its gain when newly measured data arrives. Preloaded and future playback
+    uses the refreshed cache. `LoudnessQueueChanged` carries a manual queue
+    progress snapshot at most every 100 ms. Natural completion is sent immediately,
+    before another batch can replace it. A nonempty lane with no active manual
+    decoder reports `waiting` and `waiting_for` unless paused. This notification
+    can arrive after the command response with null origin. `LoudnessStatus` reflects
+    acknowledged commands immediately. Both messages include `manual.done`, the
+    number of entries measured, deferred, failed or skipped as already processed in the current
+    queue, and `manual.total`, the sum of `done` and `remaining`. Both counts
+    survive restart. The final event on natural completion reports `done == total`
+    for the finished queue. Empty status queries and clearing reset both to zero.
+    `manual.fraction` still describes the current track. Clearing removes all
+    entries and keeps saved measurements, failures and checkpoints. `SetDeviceConditions`
+    accepts UI and System origins. Hosts report both low battery and power saver
+    as `saver`, which core reports as `power_saver`. A user enqueue that starts
+    an empty lane grants the same consent as a user resume. It overrides each
+    active system pause condition until that condition clears. A new episode
+    can pause the lane again. A user-paused lane stays paused on enqueue, and
+    import enqueues follow the active system pauses. Severe thermal conditions
+    continue to prevent smart scans.
 19. **Released library folders.** `release_root` advertises `ReleaseRoot` and
     `ResumeRoot`. Non-UI requests that pass authorization and active-root checks
     persist a non-undoable `root_release` / `root_resume` audit entry before changing
@@ -779,7 +858,7 @@ currently uses at most 32 probes; syntax message text currently comes from serde
     "and N more" when needed. Names share the 1 KiB message envelope, so long names
     may be shortened further to preserve all ten slots and the omission count.
 
-28. **Artist credits and person membership.** TrackInfo.artist remains the display credit. TrackInfo.artists represents ordered, deduplicated name identities, preferring explicit ARTISTS values over ARTIST values. Repeated values and format-defined ID3v2.4 NUL separators are recognized. ID3v2.3 explicit ARTISTS values are split on '/' (the Picard v2.3 join); no other field is split on punctuation. ID3v2.4 ARTISTS values containing a slash remain intact, and words inside a value are never used as separators. Existing album keys, album grouping, artist queries and search defaults retain their meaning. Person-view counts deduplicate tracks and album keys. Missing new fields do not establish a complete person index. Failed reads preserve previous membership and remain eligible for backfill. Artist keys are opaque, equality-only name identities, not verified real-world identities; person queries use name. Per-track names preserve the spelling read from each track within limits.max_artist_name_bytes (8192 UTF-8 bytes, truncated only at character boundaries). QueryResult.Artists.indexing indicates incomplete membership only among available, visible tracks in active roots. Offline or released active roots remain pending; removing and restoring roots does not falsely establish completeness. This signal is independent of rescan_recommended. Backfill preserves display credits, grouping and AlbumKey. Stale scan results cannot overwrite newer membership facts or falsely establish artists_complete after a tag write whose readback failed.
+28. **Artist credits and person membership.** TrackInfo.artist remains the display credit. TrackInfo.artists represents ordered, deduplicated name identities, preferring explicit ARTISTS values over ARTIST values. Repeated values and format-defined ID3v2.4 NUL separators are recognized. ID3v2.3 explicit ARTISTS values are split on '/' (the Picard v2.3 join); other explicit ARTISTS values containing a slash remain intact. ARTIST values, the display credit used when there are none, and CUE PERFORMER values are split on '/' and '／' (with or without spaces), because download sites join several people that way. Judged after folding full-width and case, adjacent pieces of at most two Latin letters, or of digits only, form one name (AC/DC, also in "AC/DC/Guest"; 22/7, also in "22/7/Guest"), written without spaces around the slash so "AC / DC" and "AC/DC" are one person. A value stays whole when that leaves one name, or when any name has no letter or digit, is a single Latin letter, is DJ or MC, or begins with feat., ft. or featuring, so names such as S/mileage, DJ/rupture, AC/DC, M/A/R/R/S and 22/7 are kept. Names made of two words, such as Love/Hate, are split unless MusicBrainz IDs say otherwise. When the number of MusicBrainz artist IDs equals the number of values either before or after splitting, that reading is used instead. No other punctuation is a separator, and words inside a value are never used as separators. Existing album keys, album grouping, artist queries and search defaults retain their meaning. Person-view counts deduplicate tracks and album keys. AlbumSummary.artists links an album's credit to people: a person of the whole name, or else the names the credit joins with '/' (the rule above) that are people with an available, visible track; placeholder names such as Various Artists or 群星 never count. Missing new fields do not establish a complete person index. Failed reads preserve previous membership and remain eligible for backfill. Artist keys are opaque, equality-only name identities, not verified real-world identities; person queries use name. Per-track names preserve the spelling read from each track within limits.max_artist_name_bytes (8192 UTF-8 bytes, truncated only at character boundaries). QueryResult.Artists.indexing indicates incomplete membership only among available, visible tracks in active roots. Offline or released active roots remain pending; removing and restoring roots does not falsely establish completeness. This signal is independent of rescan_recommended. Backfill preserves display credits, grouping and AlbumKey. Stale scan results cannot overwrite newer membership facts or falsely establish artists_complete after a tag write whose readback failed.
 
     **Implementation notes (non-normative; may change).** The current implementation
     uses parser-version markers, per-track metadata revisions and a person-index
@@ -806,3 +885,238 @@ currently uses at most 32 probes; syntax message text currently comes from serde
     **Implementation notes (non-normative; may change within the guarantees above).**
     The cpal build currently supports only shared/mix: exclusive/source requests are
     refused without changing settings. Its fallback preference is stored but inactive.
+
+<!-- api-1.1-features:start -->
+- `library_sections`
+- `album_work_grouping`
+<!-- api-1.1-features:end -->
+
+33. **Alphabetic sections and classical work grouping.** The `library_sections` feature
+    adds `library.sections`. Alphabetic track title/artist, album title/artist, and
+    artist-name lists use sort tags and ASCII transliteration. A present key starting
+    with a digit or with no useful transliteration belongs to `#`, before A in
+    ascending order and after Z in descending order. Missing keys remain last and
+    have no `index_key` or section. Offsets and rows describe their own read snapshots.
+    Search relevance, default track order and numeric sorting retain their existing rules.
+    The `album_work_grouping` feature adds `library.set_album_work_grouping`, a
+    database-only `library_edit` action. A changed setting and its album's work
+    metadata commit in one transaction. Repeating the current setting is a no-op.
+    Undo and redo honor later edits to that setting. Successful changes emit
+    `LibraryChanged` and `ActionsChanged`.
+
+<!-- api-1.2-features:start -->
+- `move_after_current`
+- `loudness_policy`
+- `loudness_queue`
+- `loudness_partial`
+- `loudness_needed`
+- `artist_cover_fallback`
+- `playback_lyrics`
+- `lyrics_offset`
+- `metadata_providers`
+- `metadata_candidate_preview`
+- `artist_images`
+- `metadata_custom_files`
+- `backup_restore`
+<!-- api-1.2-features:end -->
+
+34. **Local artist covers.** `artist_cover_fallback` adds `artist_cover` for the
+    two `artist_albums` views. Only available, visible tracks on active, accessible
+    roots count. Rank albums by distinct participating tracks descending, album
+    year descending (unknown last), normalized title ascending (empty last), then
+    album key in byte order. Try the whole album's `art_track` first, then its
+    other covered tracks in ascending ID order. After a thumbnail failure, repeat
+    the query with all failed IDs in `exclude` for this selection. Exclusions
+    affect only cover candidates. Both result fields are null when exhausted.
+
+## Metadata and playback lyrics (API 1.2)
+
+`lyrics` remains local and file-relative. `playback_lyrics` returns track-relative
+lines and words after file offset, local CUE projection and one signed user delay.
+An explicit closing timestamp gives the optional line `end_ms` in the same
+time base as `start_ms`, bounded by the track duration for playback. It ends
+the last timed piece. Plain lyrics and lines without a known end omit it.
+Positive delay shifts later. A track value overrides the global value, including
+zero. Both fields of `set_lyrics_offset` are required and nullable. The range is
+−10000 through 10000 milliseconds.
+
+In automatic mode a local plain copy can be replaced for playback by a
+matching timed copy. The local file stays unchanged. Both projections
+(`metadata_status` and `playback_lyrics`) set the optional `status.local_plain`
+when a local plain copy is available. Check `lyrics.source` for the displayed
+copy and `status.job` and `status.state` for work in progress. Choosing
+`never` restores local playback and blocks lookups until the choice changes.
+
+Queries never initiate a lookup. Check `online_lyrics` and `metadata_settings`
+before offering online search. Network and providers default off. Only Ui may
+change settings, choices or jobs. Ui and System may report device network state.
+An accepted lookup can return a job. Read the result after JobFinished, then
+confirm a candidate with its target, revision and opaque candidate ID within
+ten minutes. Search never automatically adopts a result. MetadataChanged
+invalidates a target. MetadataSettingsChanged and Resync invalidate settings
+and visible targets. Discard candidate and job identifiers on reconnect.
+
+A host `ensure` starts immediately and joins automatic work for the same target
+and input. During manual search it returns the running job ID with
+`changed: false`. Only background demand waits for one second of playback.
+`metadata_candidates` includes the sung script, word timing flag, line count
+and up to three nonblank lines of at most 80 Unicode scalar values each.
+A merged row can give `merged_count` including the displayed copy. Its
+`in_use` flag covers every pinned or active ID in the group. These fields
+and the four preview fields are optional on earlier results. Check the
+separate `metadata_candidate_preview` feature before querying previews.
+The query returns all lines including translations from the same in-memory
+snapshot, with nullable start times before user delay. A stale ID gives
+`metadata_candidate_stale`. Reading either projection never stores lyrics.
+
+## Local artist images (API 1.2)
+
+`artist_images` is available with a persistent library. Query `artist_image`
+with the artist view and name, within `limits.max_artist_name_bytes` UTF-8 bytes.
+The view is part of the page identity. Each query returns a local reference
+or a null image and the same status as `metadata_status` for that target.
+List queries use catalog data and the private store. They do not open music
+documents, enumerate SAF folders, or enqueue provider work.
+
+Use the image revision with the trusted binary `artist_image(revision, max_edge)`
+read. Re-query after a miss. Core retries ranked local covers after a read or
+decode failure. Photo references carry the oriented dimensions and attribution.
+Prepared photos fit the 128, 256, 512 and 1024 pixel buckets, preserving the
+full image and its aspect ratio. Revisions are opaque and session-local.
+Unrelated library writes leave current references stable. Requery visible
+references after CoversChanged, TracksChanged, LibraryChanged, root changes
+or Resync.
+
+Use the status revision as `expected_revision` for Ui's
+`set_metadata_choice` with `auto`, `never` or `album_cover`. A fixed album
+must belong to the page and have an accessible cover reference at commit.
+Core can recover its changed key from an available member track. When the
+fixed album cannot be located or displayed, the choice survives and the
+page uses the ranked local fallback.
+An effective local choice change emits MetadataChanged before the receipt.
+MetadataSettingsChanged also invalidates visible images. Clearing the
+metadata cache preserves artist choices, pinned legacy Commons photos and
+credits, and the existing cover cache.
+
+For `online_artist_images`, the global metadata permission, TheAudioDB
+switch, and a user-provided credential authorize picture requests, including
+MusicBrainz identity lookups. MusicBrainz receives artist names and MBIDs.
+When the whole name finds nobody, an automatic lookup tries the parts of a
+name with a second name in brackets: the outside, then at most two parts
+inside, stopping at the first part that finds the name or an alias exactly.
+Only the whole name or the outside part can bind a person automatically. A
+part inside may name somebody else, such as a member's group, so its people are
+only offered as candidates. Roles and versions inside brackets are not searched.
+A person candidate carries `matched_name`, the first part of a bracketed name
+that is the person's name or alias. A manual search splits the typed text the
+same way: without brackets it makes one request; with brackets it searches the
+parts in order until one finds the name or an alias exactly, and binds nothing.
+Album matching, file paths and artwork stay local. The displayed photo is
+independent of unrelated writes and album membership changes without
+conflicting identification. Candidate and preview revisions expire and are
+bound to the artist page and its current evidence. `needs_choice` identifies
+an unresolved person.
+
+Automatic images from retired providers stop appearing on upgrade.
+`metadata_settings.artist_source_replaced` is true for users who had the
+retired source switched on. It clears with `dismiss_artist_source_notice` or
+once TheAudioDB is enabled. The old switch never counts as consent.
+Existing MusicBrainz bindings and manual choices survive. Pinned images
+and stored credits are readable locally with the network switches off.
+A refresh miss for the same person preserves the existing automatic photo.
+The cache protects pins from eviction. Foreground automatic images can
+displace least recently read automatic images. The backlog skips those
+artists for 30 days or until a foreground lookup stores a photo. Artists
+whose files were lost return to the backlog at the next start.
+TheAudioDB gives at most one picture per person, also as a candidate: the
+square thumb, or the wide thumb if the square one is missing or unusable.
+A pinned picture stays while its bytes are stored. If they are lost, the
+person stays chosen and a lookup stores this one picture instead.
+
+For TheAudioDB, the HTTPS lookup sends the verified MusicBrainz ID and the
+user-provided credential. The media host receives the allow-listed picture
+path. Settings and public projections expose the presence and check status of
+the credential. The actual value is input-only and stays in private preferences
+apart from its use in the lookup request.
+
+With `metadata_custom_files`, a trusted host can stage supported image bytes
+for a specific artist and commit its one-time token as a `custom` choice.
+Custom image revisions resolve locally and survive clearing the online cache.
+With `artist_photo_backlog`, a trusted host can read ordered work, submit an
+`ensure_background`, cancel a job and resume from the current local backlog.
+`ArtistPhotoBacklog` and `ArtistPhotoChoices` count album-group artists unless
+`view` is `person`; then they count people by track count with the same states,
+and `next` and `names` are person names for targets with view `person`.
+Because hosts moved their artist pages to people, what was settled for an
+album-group page is copied once to the person page of the same name when that
+page has nothing of its own: explicit picture choices and, for automatic
+pages, the automatic picture shown (also one checked long ago), a miss and an
+open question. Such a person shows the picture at once, offline and without a
+request, and refreshes it on the usual schedule. The originals stay. The copy
+doesn't depend on the person index, so a person that a backfill adds later
+finds it. A credit that names no person (a joined "A/B") carries nothing to the
+people it joins, so its pinned picture does not appear on their pages. Pinned
+and own pictures stay protected from eviction. If the copy fails, the library
+still opens and the copy is tried again at the next open.
+Foreground artist and lyric requests take precedence at request boundaries.
+The backlog reports `with_picture`, `remaining`, `needs_choice`,
+`nothing_found`, `failed`, and `excluded` as mutually exclusive counts.
+A pause includes a structured `blocked` reason: `storage_full` for the limit
+of the picture store, `device_storage_full` for a device without free space,
+`io` or `db` for other device-wide failures. While blocked the counts stay
+real where they can be read and show what a running search would find, also
+with the source switched off. If counting itself fails, `blocked` gives the
+reason and the counts are zero. `next` holds the artists that
+`ensure_background` accepts. A person chosen by the user without a picture
+is among them. `review` counts as `excluded`. A failed artist leaves the active
+backlog until its retry window opens. Interrupted or changed work gets a
+bounded number of retries for the same evidence. During the short wait it
+counts as `remaining` and is left out of `next`. Missing image slots are
+skipped while their negative entry is fresh.
+Background publication preserves the stored pictures of other artists.
+
+### Manual backup and restore (API 1.2)
+
+With `backup_restore`, only the local UI may export, inspect or restore backups. These commands
+cannot be granted to an agent. The host supplies portable settings only,
+including the current settings on restore for the private safety copy.
+Paths are local staging files. An internal copy is addressed by
+`safety:<safety_id>` on inspection and restore. The UI shows the preview
+and asks for confirmation before submitting its token as `expected`.
+Changing the file or the library matches invalidates that token.
+
+A restore replaces live user data, clears obsolete undo records, stops
+playback and leaves a resumable queue. It preserves folder access, output
+settings and local credentials. Online consent is reset, including on undo.
+The application retains up to three safety copies. It prunes older copies
+above 256 MiB combined and always keeps the latest undo. Safety copies
+store pictures separately and are exempt from the export size and row caps.
+Only a trusted UI may query `safety_backups` for the copies, persisted reports
+and any pending host settings. The smaller `pending_restore` startup query
+returns the same response with an empty list. Apply settings idempotently
+in one durable write before sending `acknowledge_restore` with that safety ID.
+Until acknowledged, further restores are refused. Startup completes committed
+state changes before loading playback or network preferences and discards
+uncommitted staged files. Confirmation pauses playback and commands that
+would mutate user state return retryable job_busy. A refusal leaves the
+play paused at its position. Only a successful restore ends it. After
+commit, a finishing warning means the restore succeeded and any outstanding
+publication or cleanup will be retried on startup.
+After success, re-read the snapshot, library, history, playlists, actions
+and metadata preferences. Read pending settings and apply only recognized
+host preferences before acknowledging the restore. The first 1,000 unmatched songs are listed in the restore receipt and all skipped plays
+are counted separately. Backup files contain private listening history.
+
+Version 1 uses a single UTF-8 JSON document with format `mpmp-backup`.
+The size limit is 128 MiB, including up to 64 MiB of custom image bytes
+before base64 encoding. The host object is limited to 64 KiB. It must
+exclude credentials, credential checks, network consent and device settings.
+The file holds at most 100,000 referenced tracks, 500,000 plays, 10,000
+playlists and 500,000 manual playlist items in total. Preview counts come
+from the validated contents. Row IDs are meaningful only in the originating
+library, identified by its persistent library ID. Other libraries map songs
+by relative path and duration (including sheet and segment for CUE), then
+by unique tags and duration. Unmappable folder predicates skip the affected
+smart playlist and are reported before confirmation. The backup includes
+artist rejections, forced folder encodings, manual loudness requests and
+their user pause. Device power and thermal overrides stay local.

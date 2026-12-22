@@ -2,6 +2,8 @@ use super::*;
 
 /// What `run_command` leaves to do.
 pub(super) enum Flow {
+    Backup,
+    Metadata,
     Withdrawn,
     Done(Result<Receipt, ContractError>),
     /// An agent's command, to check off the actor.
@@ -63,6 +65,22 @@ impl Actor {
                 format!("{} {why} ({})", origin.kind(), command.name()),
             ));
         }
+        // A confirmed restore owns the user state until the transaction
+        // ends. Keep the paused play open until the commit decision.
+        if self
+            .requests
+            .backup
+            .as_ref()
+            .is_some_and(|a| matches!(a.command, Command::RestoreBackup { .. }))
+            && !matches!(
+                command,
+                Command::Pause
+                    | Command::SetDeviceConditions { .. }
+                    | Command::SetMetadataNetworkState { .. }
+            )
+        {
+            return Err(ContractError::failed(ErrorCode::JobBusy, "restore_running").retryable());
+        }
         // Approving a held agent command that acts on a location or a music folder: it is
         // checked again off the actor (the `Confirm` is answered once that is done). The
         // user's answer is taken now: it can no longer expire or be answered again.
@@ -80,6 +98,15 @@ impl Actor {
                     held: Box::new(held),
                 });
             }
+        }
+        if matches!(
+            command,
+            Command::AcknowledgeRestore { .. }
+                | Command::ExportBackup { .. }
+                | Command::InspectBackup { .. }
+                | Command::RestoreBackup { .. }
+        ) {
+            return Ok(Flow::Backup);
         }
         // The user's grants decide for an agent (`Check`): those checks that call the file
         // system (with the command's time limit: an offline network location must not hold
@@ -121,6 +148,20 @@ impl Actor {
                 let view = ctx.view(&command, &targets);
                 return Err(self.hold(command, (origin, registered), key, class, None, view));
             }
+        }
+        if matches!(
+            command,
+            Command::SetMetadataNetwork { .. }
+                | Command::SetMetadataProvider { .. }
+                | Command::SetTheaudiodbKey { .. }
+                | Command::ClearTheaudiodbKey
+                | Command::DismissArtistSourceNotice
+                | Command::SetLyricsOffset { .. }
+                | Command::LookupMetadata { .. }
+                | Command::SetMetadataChoice { .. }
+                | Command::ClearMetadataCache
+        ) {
+            return Ok(Flow::Metadata);
         }
         Ok(self.command(command, origin, registered, None, None, None))
     }
@@ -357,6 +398,15 @@ impl Actor {
                 to,
                 expected_revision,
             } => self.command_move(entry, to, expected_revision)?,
+            Command::MoveAfterCurrent {
+                entries,
+                expected_revision,
+                expected_current,
+            } => self.playback.queue.move_after_current(
+                &entries,
+                expected_revision,
+                expected_current,
+            )?,
             Command::Clear { expected_revision } => self.command_clear(expected_revision)?,
             Command::SetShuffle { shuffle } => self.command_set_shuffle(shuffle)?,
             Command::SetRepeat { mode } => self.command_set_repeat(mode)?,
@@ -368,6 +418,16 @@ impl Actor {
                 self.command_remove_root(root, origin, grant, &mut receipt)?
             }
             Command::Rescan => self.command_rescan(origin, &mut receipt)?,
+            Command::SetAlbumWorkGrouping { album, mode } => {
+                let done = self
+                    .catalog
+                    .set_album_work_grouping(&album, mode, origin, grant)?;
+                receipt.action = done.action;
+                if done.action.is_some() {
+                    self.album_work_grouping_changed();
+                }
+                done.action.is_some()
+            }
             Command::SetRating { tracks, rating } => {
                 self.command_set_rating(tracks, rating, origin, &mut receipt)?
             }
@@ -397,6 +457,36 @@ impl Actor {
             Command::SetVolume { volume } => self.command_set_volume(volume)?,
             Command::SetMuted { muted } => self.command_set_muted(muted)?,
             Command::SetVolumeMode { mode } => self.command_set_volume_mode(mode)?,
+            Command::SetLoudnessPolicy { policy } => self.set_loudness_policy(policy)?,
+            command @ (Command::SetMetadataNetwork { .. }
+            | Command::SetMetadataProvider { .. }
+            | Command::SetTheaudiodbKey { .. }
+            | Command::ClearTheaudiodbKey
+            | Command::DismissArtistSourceNotice
+            | Command::SetMetadataNetworkState { .. }
+            | Command::SetLyricsOffset { .. }
+            | Command::LookupMetadata { .. }
+            | Command::SetMetadataChoice { .. }
+            | Command::CancelMetadata { .. }
+            | Command::ClearMetadataCache) => self.metadata_command(command, origin)?,
+            Command::SetDeviceConditions { power, thermal } => {
+                self.set_device_conditions(power, thermal)?
+            }
+            Command::EnqueueLoudness { scope } => {
+                self.manual_loudness(crate::loudness_scheduler::Control::Enqueue {
+                    scope,
+                    user: !matches!(origin, Origin::System),
+                })?
+            }
+            Command::PauseLoudness => {
+                self.manual_loudness(crate::loudness_scheduler::Control::Pause)?
+            }
+            Command::ResumeLoudness => {
+                self.manual_loudness(crate::loudness_scheduler::Control::Resume)?
+            }
+            Command::ClearLoudnessQueue => {
+                self.manual_loudness(crate::loudness_scheduler::Control::Clear)?
+            }
             Command::SetReplayGain {
                 mode,
                 preamp_db,
@@ -441,6 +531,10 @@ impl Actor {
                 &mut receipt,
             )?,
             Command::RevokePermission { grant } => self.command_revoke_permission(grant)?,
+            Command::AcknowledgeRestore { .. }
+            | Command::ExportBackup { .. }
+            | Command::InspectBackup { .. }
+            | Command::RestoreBackup { .. } => unreachable!(),
             Command::Unknown => self.command_unknown()?,
         };
         if receipt.action.is_some() {

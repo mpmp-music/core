@@ -1,0 +1,16 @@
+{
+  "request_id": 114,
+  "idempotency_key": null,
+  "command": {
+    "type": "lookup_metadata",
+    "target": {
+      "type": "artist_image",
+      "view": "person",
+      "name": "Miren Dalen"
+    },
+    "action": {
+      "type": "images",
+      "candidate_id": "c-person"
+    }
+  }
+}

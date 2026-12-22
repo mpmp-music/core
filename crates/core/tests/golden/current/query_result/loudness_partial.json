@@ -1,0 +1,8 @@
+{
+  "type": "loudness",
+  "loudness": null,
+  "partial": {
+    "measured_frames": 44100,
+    "total_frames": 88200
+  }
+}

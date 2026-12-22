@@ -37,6 +37,7 @@ impl Actor {
     }
 
     pub(super) fn authorize_playback(&mut self) {
+        self.output.waiting_for_rebuilt_callback = false;
         self.output.output_policy.cancel();
         self.output.output_policy.prepare_output();
         // Only a new user operation starts playback; failed opens return to Paused.
@@ -82,6 +83,13 @@ impl Actor {
                     if hard_loss {
                         self.output.output_policy.cancel();
                     }
+                    tracing::info!(
+                        generation = facts.generation,
+                        hard_loss,
+                        unavailable,
+                        fixed,
+                        "pausing for output loss"
+                    );
                     self.output_action(policy::Action::PauseClose);
                     if fixed {
                         self.output_failed(&EngineError::Output(
@@ -123,6 +131,16 @@ impl Actor {
                     self.emit_state();
                 }
                 return;
+            }
+            if facts.contains(mpmp_engine::output::OutputEvent::DefaultStreamInvalidated) {
+                tracing::info!(
+                    generation = facts.generation,
+                    "default output stream invalidated; waiting for route to settle"
+                );
+                // Retire the dead stream before native transport can try restarting it.
+                // The policy below waits for a possible host pause before reopening.
+                self.close_output();
+                self.emit_state();
             }
             if facts.contains(mpmp_engine::output::OutputEvent::Xrun) {
                 tracing::debug!(generation = facts.generation, "output xrun");
@@ -195,6 +213,35 @@ impl Actor {
         ) {
             self.output_action(action);
         }
+        self.poll_output_transport();
+    }
+
+    fn poll_output_transport(&mut self) {
+        use mpmp_engine::OutputTransportIssue;
+
+        if self.engine.callback_count() > 0 {
+            self.output.waiting_for_rebuilt_callback = false;
+        }
+        let watch = self.playback.state == PlayState::Playing
+            && self.output.output_policy.next_due().is_none();
+        match self.engine.poll_output_transport(self.now_ms(), watch) {
+            Some(OutputTransportIssue::ClosePaused(error)) => self.pause_close_output(Some(error)),
+            Some(OutputTransportIssue::Rebuild) => {
+                if std::mem::take(&mut self.output.waiting_for_rebuilt_callback) {
+                    self.pause_close_output(Some(mpmp_engine::output::OutputError::Backend(
+                        "replacement output did not resume callbacks".into(),
+                    )));
+                    return;
+                }
+                self.close_output();
+                if self.output.output_at.is_some() {
+                    self.output.waiting_for_rebuilt_callback = true;
+                    self.emit_state();
+                    self.output_action(policy::Action::Rebuild);
+                }
+            }
+            None => {}
+        }
     }
 
     pub(super) fn remember_pause_anchor(&self) {
@@ -224,7 +271,7 @@ impl Actor {
         if preserve {
             self.remember_pause_anchor();
         }
-        let frozen = self.engine.freeze_output();
+        let frozen = self.engine.freeze_queue();
         self.reduce_frozen(frozen, transport);
     }
 
@@ -233,8 +280,8 @@ impl Actor {
         if self.playback.state == PlayState::Playing {
             self.playback.state = PlayState::Paused;
         }
-        let (frozen, thread) = self.engine.freeze_output_detached();
-        self.engine_events = self.engine.events();
+        let (frozen, thread) = self.engine.freeze_queue_detached();
+        self.engine_events = self.engine.queue_events();
         self.reduce_frozen_inner(frozen, self.playback.state, false);
         self.rebase_hint(false);
         thread
@@ -242,7 +289,7 @@ impl Actor {
 
     pub(super) fn reduce_frozen(
         &mut self,
-        frozen: mpmp_engine::FrozenOutput,
+        frozen: mpmp_engine::FrozenOutput<EngineEvent>,
         transport: PlayState,
     ) {
         self.reduce_frozen_inner(frozen, transport, true);
@@ -250,7 +297,7 @@ impl Actor {
 
     pub(super) fn reduce_frozen_inner(
         &mut self,
-        frozen: mpmp_engine::FrozenOutput,
+        frozen: mpmp_engine::FrozenOutput<EngineEvent>,
         transport: PlayState,
         recover_successor: bool,
     ) {
@@ -271,40 +318,55 @@ impl Actor {
         let was_limited = self.limits.stop_after_current.is_some();
         let mut recovery_from = None;
         let mut defer_recovery = false;
-        let mut ended_entries = Vec::new();
+        let mut remaining = MAX_CONSECUTIVE_FAILURES;
+        let mut ended_entries = self.playback.failed_next.clone();
         for event in frozen.events {
-            let deferred_start = self
+            let current = self
                 .playback
                 .playing
                 .as_ref()
-                .is_some_and(|p| self.playback.instances[&p.instance].deferred_start);
-            if let EngineEvent::TrackFailed { entry, .. } = &event
+                .map(|p| &self.playback.instances[&p.instance]);
+            let deferred_start = current.is_some_and(|i| i.deferred_start);
+            let budget = current.map_or(MAX_CONSECUTIVE_FAILURES, |i| {
+                if i.failed_tail || !matches!(event, EngineEvent::EndOfQueue { .. }) {
+                    i.failure_budget.saturating_sub(1)
+                } else {
+                    MAX_CONSECUTIVE_FAILURES
+                }
+            });
+            if let EngineEvent::TrackFailed { entry, .. } | EngineEvent::NoAudio { entry } = &event
                 && let Some(instance) = self.playback.instances.get(&entry.0)
             {
                 ended_entries.push(instance.entry);
             }
-            let completed = if matches!(&event, EngineEvent::EndOfQueue { entry }
-                if self.playback.playing.as_ref().is_some_and(|p| p.instance == entry.0))
-            {
-                self.playback
-                    .playing
-                    .as_ref()
-                    .map(|p| self.playback.instances[&p.instance].entry)
-            } else {
-                None
-            };
-            if let Some(entry) = completed {
-                ended_entries.push(entry);
-            }
-            if let Some(entry) = self.reduce_engine(event, false).or(completed) {
+            // Only failures must be excluded from a repeat. A completed
+            // successor can legitimately be followed by the same queue entry.
+            if let Some(entry) = self.reduce_engine(event, false) {
                 recovery_from = Some(entry);
                 defer_recovery = deferred_start;
+                remaining = budget;
             }
             if self.playback.playing.is_some() {
                 // An actually started successor supersedes an earlier failure.
                 recovery_from = None;
             }
         }
+        // A rendered failed tail is a real play for position and history,
+        // but cannot be resumed on a replacement stream.
+        if let Some(p) = &self.playback.playing
+            && self.playback.instances[&p.instance].failed_tail
+        {
+            recovery_from = self.current_entry();
+            remaining = self.playback.instances[&p.instance]
+                .failure_budget
+                .saturating_sub(1);
+            self.finish_playing(EndReason::Failed, &Origin::System);
+            self.output.output_at = None;
+            if was_limited {
+                self.reach_stop_limit(PlaybackLimitReason::CurrentFailed, EndReason::Failed);
+            }
+        }
+        self.settle_failed_tails(u64::MAX);
         if recover_successor
             && !was_limited
             && self.playback.playing.is_none()
@@ -312,13 +374,14 @@ impl Actor {
         {
             let mut from = ended;
             let mut next = None;
-            for _ in 0..MAX_CONSECUTIVE_FAILURES {
-                let Some(candidate) = self
-                    .playback
-                    .queue
-                    .next_after(Some(from))
-                    .filter(|&e| e != from)
-                else {
+            while remaining > 0 {
+                let queue = &self.playback.queue;
+                let candidate = if queue.entry(from).is_none() {
+                    queue.upcoming()
+                } else {
+                    queue.next_after(Some(from))
+                };
+                let Some(candidate) = candidate else {
                     break;
                 };
                 if !ended_entries.contains(&candidate) {
@@ -326,6 +389,7 @@ impl Actor {
                     break;
                 }
                 from = candidate;
+                remaining -= 1;
             }
             if let Some(next) = next {
                 self.play_or_skip_with_budget(
@@ -333,7 +397,7 @@ impl Actor {
                     0,
                     &Origin::System,
                     false,
-                    MAX_CONSECUTIVE_FAILURES,
+                    remaining,
                     defer_recovery,
                 );
             } else {
@@ -433,12 +497,15 @@ impl Actor {
             // New streams remain silent until all pre-retirement disconnect evidence is
             // applied. The persistent device latch also covers notifications during open.
             self.engine.pause();
+            tracing::info!(instance, frame, "rebuilding output stream");
             match self.engine.rebuild_output(track, frame) {
                 Ok(path) => {
                     let disconnected = self.apply_output_transport();
                     self.output_recovered();
+                    let mut path = convert_signal_path(&path);
+                    path.output_latency = self.output_latency_info();
                     if let Some(playing) = &mut self.playback.playing {
-                        playing.signal_path = Some(convert_signal_path(&path));
+                        playing.signal_path = Some(path);
                     }
                     self.output.output_at = None;
                     self.output.unrendered_resume = Some((instance, frame));
@@ -478,12 +545,7 @@ impl Actor {
                     let failed = self.fail_current(error.code, error.message, false);
                     let next = failed
                         .filter(|_| self.playback.state != PlayState::Stopped)
-                        .and_then(|entry| {
-                            self.playback
-                                .queue
-                                .next_after(Some(entry))
-                                .filter(|&e| e != entry)
-                        });
+                        .and_then(|entry| self.playback.queue.upcoming().filter(|&e| e != entry));
                     let Some(next) = next.filter(|_| failures < MAX_CONSECUTIVE_FAILURES) else {
                         self.stop_engine();
                         return RebuildResult::Stopped;
@@ -531,22 +593,29 @@ impl Actor {
         }
     }
 
+    fn pause_close_output(&mut self, error: Option<mpmp_engine::output::OutputError>) {
+        let already_paused = self.playback.state == PlayState::Paused;
+        self.playback.state = PlayState::Paused;
+        self.close_output_with_pause_anchor(already_paused);
+        if self.playback.playing.is_some() {
+            self.playback.state = PlayState::Paused;
+            if let Some(error) = error {
+                self.output.output_policy.cancel();
+                self.output_failed(&EngineError::Output(error));
+            }
+        }
+        self.rebase_hint(false);
+        self.persistence.dirty = true;
+        self.emit_state();
+        self.emit_position();
+    }
+
     pub(super) fn output_action(&mut self, action: policy::Action) {
         use policy::Action;
         match action {
-            Action::PauseClose => {
-                let already_paused = self.playback.state == PlayState::Paused;
-                self.playback.state = PlayState::Paused;
-                self.close_output_with_pause_anchor(already_paused);
-                if self.playback.playing.is_some() {
-                    self.playback.state = PlayState::Paused;
-                }
-                self.rebase_hint(false);
-                self.persistence.dirty = true;
-                self.emit_state();
-                self.emit_position();
-            }
+            Action::PauseClose => self.pause_close_output(None),
             Action::PauseRebuild | Action::PauseCheckFormat => {
+                tracing::info!(?action, "pausing for output recovery");
                 self.pause();
                 if action == Action::PauseRebuild {
                     self.output_action(Action::Follow);

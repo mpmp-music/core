@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 mpmp-media-io.workspace = true
 symphonia.workspace = true
@@ -13,10 +16,9 @@ rubato.workspace = true
 crossbeam-channel.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-# Pure Rust BS.1770 / EBU R128 meter; no C library or external ffmpeg at runtime.
-ebur128 = "=0.1.10"
 
 [dev-dependencies]
+ebur128 = "=0.1.10"
 tempfile.workspace = true
 hound.workspace = true
 

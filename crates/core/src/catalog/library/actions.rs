@@ -1,6 +1,35 @@
 use super::*;
+use crate::contract::WorkGrouping;
 
 impl Actions for Library {
+    fn set_album_work_grouping(
+        &self,
+        album: &str,
+        mode: WorkGrouping,
+        origin: &Origin,
+        grant: Option<GrantId>,
+    ) -> Result<Recorded<()>, ContractError> {
+        let mode = match mode {
+            WorkGrouping::Auto => mpmp_library::WorkGrouping::Auto,
+            WorkGrouping::On => mpmp_library::WorkGrouping::On,
+            WorkGrouping::Off => mpmp_library::WorkGrouping::Off,
+            WorkGrouping::Unknown => {
+                return Err(
+                    ContractError::unknown_variant("work grouping mode").with_field("command.mode")
+                );
+            }
+        };
+        let label = origin.label();
+        let done = Library::set_album_work_grouping(
+            self,
+            &mpmp_library::AlbumKey(album.to_owned()),
+            mode,
+            action_meta(&label, grant, origin),
+        )
+        .map_err(|e| library_error(e).with_field("command.album"))?;
+        Ok(recorded(done))
+    }
+
     fn set_rating(
         &self,
         tracks: &[TrackId],
@@ -83,6 +112,7 @@ impl Actions for Library {
             tracks: contract_ids(effect.tracks),
             playlists: effect.playlists.iter().map(|p| PlaylistId(p.0)).collect(),
             roots: effect.roots.iter().map(|r| RootId(r.0)).collect(),
+            albums: effect.albums,
             rescan,
         })
     }
@@ -166,6 +196,7 @@ impl Actions for Library {
             tracks: contract_ids(effect.tracks),
             playlists: effect.playlists.iter().map(|p| PlaylistId(p.0)).collect(),
             roots: effect.roots.iter().map(|r| RootId(r.0)).collect(),
+            albums: effect.albums,
             rescan,
         })
     }

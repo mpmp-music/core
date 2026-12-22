@@ -48,7 +48,8 @@
       "play_count": 0,
       "skip_count": 0,
       "last_played_at_ms": null,
-      "first_played_at_ms": null
+      "first_played_at_ms": null,
+      "gain_data": "none"
     },
     "signal_path": {
       "codec": "flac",
@@ -67,7 +68,18 @@
       "share_mode": "exclusive",
       "output_device_id": "cpal:example",
       "backend": "wasapi",
-      "sample_integrity": "verified"
+      "sample_integrity": "verified",
+      "source": {
+        "decoder": {
+          "codec": "flac",
+          "implementation": "symphonia"
+        }
+      },
+      "output_latency": {
+        "ms": 12.5,
+        "estimated": false,
+        "buffer_frames": 240
+      }
     }
   }
 }

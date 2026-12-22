@@ -1,0 +1,57 @@
+{
+  "type": "metadata_candidates",
+  "revision": "r-artist-choice",
+  "expires_at_ms": 1792541400000,
+  "candidates": [
+    {
+      "type": "person",
+      "candidate_id": "c-person",
+      "provider": "theaudiodb",
+      "score": 90,
+      "reasons": [
+        "album"
+      ],
+      "mbid": "01234567-89ab-cdef-0123-456789abcdef",
+      "name": "Miren Dalen",
+      "aliases": [
+        "Miren"
+      ],
+      "kind": "Person",
+      "area": "France",
+      "years": "1980–",
+      "disambiguation": "singer",
+      "matched_albums": [
+        "Mountain Lights"
+      ],
+      "matched_name": "Miren"
+    },
+    {
+      "type": "image",
+      "candidate_id": "c-image",
+      "provider": "theaudiodb",
+      "score": 95,
+      "reasons": [
+        "preferred"
+      ],
+      "mbid": "01234567-89ab-cdef-0123-456789abcdef",
+      "title": "Thumbnail",
+      "width": 600,
+      "height": 800,
+      "attribution": {
+        "title": "Miren in concert",
+        "author": "",
+        "credit": "TheAudioDB",
+        "source_url": "https://www.theaudiodb.com/artist/12345",
+        "license": "unknown",
+        "version": null,
+        "jurisdiction": null,
+        "license_url": null,
+        "pd_basis": null,
+        "notices": [],
+        "changes": []
+      },
+      "preview_revision": "preview-artist-photo",
+      "wide": true
+    }
+  ]
+}

@@ -99,6 +99,10 @@ pub struct PlaylistSummary {
     pub track_count: u64,
     /// Total duration of the same tracks (unknown durations count as 0).
     pub duration_ms: u64,
+    /// Up to four tracks with artwork from distinct albums, in playlist order.
+    /// Smart playlists consider at most the first 256 results.
+    #[serde(default)]
+    pub cover_tracks: Vec<TrackId>,
     /// Bumped by every edit (not by delete or restore).
     pub revision: u64,
     /// Unix milliseconds.
@@ -413,9 +417,9 @@ pub(crate) use self::purge::purge_guarded_with_clock;
 pub(crate) use self::purge::purge_selection;
 
 mod browse;
-pub(crate) use self::browse::Counts;
 pub(crate) use self::browse::ExportTrack;
-pub(crate) use self::browse::SmartCounts;
+pub(crate) use self::browse::PlaylistStatsCache;
+pub(crate) use self::browse::StatsSnapshot;
 pub(crate) use self::browse::export_tracks;
 pub(crate) use self::browse::items;
 pub(crate) use self::browse::playback;
@@ -423,6 +427,7 @@ pub(crate) use self::browse::summaries;
 pub(crate) use self::browse::summary;
 pub(crate) use self::browse::summary_and_items;
 pub(crate) use self::browse::track_ids;
+pub(crate) use browse::loudness_needed;
 
 use self::browse::summarize;
 

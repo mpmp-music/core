@@ -9,8 +9,9 @@ use crate::Result;
 use crate::text::{SearchQuery, normalize};
 use crate::track_query::TrackRow;
 use crate::types::{
-    AlbumKey, AlbumSort, AlbumSummary, ArtistSummary, CueTrack, EndedReason, HistoryEntry, Page,
-    Paged, PlayEvent, PlayEventId, ReplayGain, Root, RootId, Track, TrackId,
+    AlbumKey, AlbumSort, AlbumSummary, ArtistRef, ArtistSummary, CueTrack, EndedReason,
+    HistoryEntry, Page, Paged, PlayEvent, PlayEventId, ReplayGain, Root, RootId, SearchFields,
+    Track, TrackId,
 };
 
 /// A track's gain and peak come as a pair from one source: its measurement when there is
@@ -32,7 +33,12 @@ const TRACK_COLUMNS: &str = "t.id, t.root_id, t.rel_path, t.available, t.size, t
     t.has_embedded_art, t.tag_encoding, t.added_at, t.updated_at, t.has_folder_art,
     t.cue_sheet, t.cue_number, t.cue_start, t.cue_end, t.album_group_artist,
     EXISTS(SELECT 1 FROM track_loudness l WHERE l.track_id=t.id),
-    EXISTS(SELECT 1 FROM album_loudness l WHERE l.album_key=t.album_key AND l.integrated_lufs IS NOT NULL), t.artists_source, t.artists_parser_version, t.cover_revision"
+    EXISTS(SELECT 1 FROM album_loudness l WHERE l.album_key=t.album_key AND l.integrated_lufs IS NOT NULL), t.artists_source, t.artists_parser_version, t.cover_revision,
+    substr(t.title_sort, 1, 1), substr(t.artist_sort, 1, 1), t.composer, t.work, t.movement,
+    CASE WHEN t.root_id IN (SELECT id FROM roots WHERE path LIKE 'content://%')
+         THEN NOT EXISTS (SELECT 1 FROM track_tags WHERE track_id=t.id AND key='TITLE'
+                          AND value=t.title COLLATE BINARY)
+         ELSE 0 END"
 ;
 
 fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
@@ -50,6 +56,14 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
         size: row.get::<_, i64>(4)? as u64,
         mtime_ms: row.get(5)?,
         title: row.get(6)?,
+        // Even old SAF scans kept raw tags separate from file_stem(display_path).
+        // A missing or disagreeing TITLE cannot establish provenance.
+        unverified_document_title: row.get(49)?,
+        index_key: row_bucket(row, 44)?,
+        artist_index_key: row_bucket(row, 45)?,
+        composer: row.get(46)?,
+        work: row.get(47)?,
+        movement: row.get(48)?,
         artist: row.get(7)?,
         artists: Vec::new(),
         artists_source: source,
@@ -100,26 +114,77 @@ fn track_from_row(row: &Row<'_>) -> rusqlite::Result<Track> {
 }
 
 const ALBUM_COLUMNS: &str = "album_key, title, artist, year, track_count, disc_count,
-    duration_ms, art_track, added_at";
+    duration_ms, art_track, added_at, substr(title_sort, 1, 1), substr(artist_sort, 1, 1),
+    COALESCE((SELECT work_grouping FROM album_settings s WHERE s.album_key=albums.album_key), 'auto'),
+    works";
 
-fn album_from_row(row: &Row<'_>) -> rusqlite::Result<AlbumSummary> {
+fn album_from_row(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<AlbumSummary> {
+    let artist: Option<String> = row.get(2)?;
     Ok(AlbumSummary {
         key: AlbumKey(row.get(0)?),
         title: row.get(1)?,
-        artist: row.get(2)?,
+        artists: match &artist {
+            Some(credit) => album_people(conn, credit)?,
+            None => Vec::new(),
+        },
+        artist,
         year: row.get(3)?,
         track_count: row.get(4)?,
         disc_count: row.get(5)?,
         duration_ms: row.get::<_, i64>(6)? as u64,
         art_track: row.get::<_, Option<i64>>(7)?.map(TrackId),
         added_at: row.get(8)?,
+        index_key: row_bucket(row, 9)?,
+        work_grouping: crate::WorkGrouping::parse(&row.get::<_, String>(11)?),
+        works: row.get(12)?,
     })
 }
 
-const ARTIST_COLUMNS: &str = "name, album_count, track_count";
+/// The people an album's credit names: a person of the whole name, or else the
+/// names it joins with "/" (the rule of track credits) that are people. Only people
+/// with an available, visible track and no placeholder (Various Artists, 群星) count.
+fn album_people(conn: &Connection, credit: &str) -> rusqlite::Result<Vec<ArtistRef>> {
+    let person = |name: &str| -> rusqlite::Result<Option<ArtistRef>> {
+        let norm = normalize(name);
+        if crate::metadata::artist_tags::placeholder(&norm) {
+            return Ok(None);
+        }
+        let key = crate::person::person_key(&norm);
+        let exists = conn
+            .prepare_cached(
+                "SELECT 1 FROM track_artists a JOIN tracks t ON t.id=a.track_id
+                 WHERE a.artist_key=?1 AND t.available=1 AND t.hidden=0 LIMIT 1",
+            )?
+            .exists([&key])?;
+        Ok(exists.then(|| ArtistRef {
+            key,
+            name: name.to_owned(),
+        }))
+    };
+    if let Some(whole) = person(credit)? {
+        return Ok(vec![whole]);
+    }
+    let names = crate::person::split_credits(&[credit], 0);
+    if names == [credit] {
+        return Ok(Vec::new());
+    }
+    names
+        .iter()
+        .filter_map(|name| person(name).transpose())
+        .collect()
+}
+
+fn row_bucket(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
+    Ok(crate::sort_index::index_key(
+        row.get::<_, Option<Vec<u8>>>(column)?.as_deref(),
+    ))
+}
+
+const ARTIST_COLUMNS: &str = "name, album_count, track_count, substr(artist_sort, 1, 1)";
 
 fn artist_from_row(row: &Row<'_>) -> rusqlite::Result<ArtistSummary> {
     Ok(ArtistSummary {
+        index_key: row_bucket(row, 3)?,
         key: None,
         name: row.get(0)?,
         album_count: row.get(1)?,
@@ -212,8 +277,16 @@ pub(crate) fn tracks(conn: &Connection, ids: &[TrackId]) -> Result<Vec<Track>> {
     Ok(ids.iter().filter_map(|id| found.get(id).cloned()).collect())
 }
 
-/// Statistics and user data of one track: plays, skips, last and first played, rating, loved.
-type RowExtra = (i64, i64, Option<i64>, Option<i64>, Option<u8>, bool);
+/// Statistics, user data and gain-data state of one track.
+type RowExtra = (
+    i64,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<u8>,
+    bool,
+    crate::GainData,
+);
 
 /// [`TrackRow`]s for `ids` in that order (unknown ids skipped), with the tags `keys`
 /// (upper case).
@@ -238,10 +311,11 @@ pub(crate) fn track_rows(
         let ids = chunk.iter().copied();
         let sql = format!(
             "SELECT t.id, COALESCE(s.play_count, 0), COALESCE(s.skip_count, 0),
-                    s.last_played_at, s.first_played_at, u.rating, COALESCE(u.loved, 0)
+                    s.last_played_at, s.first_played_at, u.rating, COALESCE(u.loved, 0), g.state
              FROM tracks t
              LEFT JOIN track_stats s ON s.track_id = t.id
              LEFT JOIN track_user u ON u.track_id = t.id
+             JOIN track_scan_state g ON g.track_id = t.id
              WHERE t.id IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -256,6 +330,7 @@ pub(crate) fn track_rows(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ),
             );
         }
@@ -285,7 +360,7 @@ pub(crate) fn track_rows(
     Ok(tracks
         .into_iter()
         .map(|track| {
-            let (plays, skips, last, first, rating, loved) =
+            let (plays, skips, last, first, rating, loved, gain_data) =
                 extra.get(&track.id.0).copied().unwrap_or_default();
             TrackRow {
                 play_count: plays.max(0) as u64,
@@ -294,6 +369,7 @@ pub(crate) fn track_rows(
                 first_played_at: first,
                 rating,
                 loved,
+                gain_data,
                 tags: tags.get(&track.id.0).cloned().unwrap_or_default(),
                 track,
             }
@@ -312,6 +388,59 @@ pub(crate) fn location(conn: &Connection, id: TrackId) -> Result<Option<(PathBuf
             Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?))
         })
         .optional()?)
+}
+
+/// Where a track's cover is read from, and its folder: only for an available track in a
+/// folder that is not removed (one indexed lookup).
+pub(crate) struct CoverLocation {
+    pub root_path: PathBuf,
+    pub rel_path: String,
+    pub root: RootId,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub metadata_revision: i64,
+    pub cover_revision: Option<String>,
+}
+
+pub(crate) fn cover_location(conn: &Connection, id: TrackId) -> Result<Option<CoverLocation>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT r.path, t.rel_path, t.root_id, t.size, t.mtime_ms,
+                    t.metadata_revision, t.cover_revision FROM tracks t JOIN roots r ON r.id = t.root_id
+             WHERE t.id = ?1 AND t.available = 1 AND r.removed = 0",
+        )?
+        .query_row([id.0], |row| {
+            Ok(CoverLocation {
+                root_path: PathBuf::from(row.get::<_, String>(0)?),
+                rel_path: row.get(1)?,
+                root: RootId(row.get(2)?),
+                size: row.get::<_, i64>(3)? as u64,
+                mtime_ms: row.get(4)?,
+                metadata_revision: row.get(5)?,
+                cover_revision: row.get(6)?,
+            })
+        })
+        .optional()?)
+}
+
+/// Read ordered artwork candidates (track ID, album key or SQL NULL).
+pub(crate) fn representative_covers(mut rows: rusqlite::Rows<'_>) -> Result<Vec<TrackId>> {
+    let mut tracks = Vec::new();
+    let mut albums = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rusqlite::types::ValueRef::Text(album) = row.get_ref(1)? else {
+            continue;
+        };
+        if albums.iter().any(|key: &Vec<u8>| key == album) {
+            continue;
+        }
+        tracks.push(TrackId(row.get(0)?));
+        if tracks.len() == 4 {
+            break;
+        }
+        albums.push(album.to_vec());
+    }
+    Ok(tracks)
 }
 
 /// What a track of a CUE sheet is cut from, as stored: CD frames and the file's sample
@@ -373,15 +502,43 @@ pub(crate) fn count(conn: &Connection, table: &str, artist: Option<&str>) -> Res
 fn album_order(sort: AlbumSort) -> &'static str {
     match sort {
         // Matches the `albums_title` index.
-        AlbumSort::Title => "title_norm = '', title_norm, album_key",
-        AlbumSort::Artist => "artist_norm, title_norm = '', title_norm, album_key",
+        AlbumSort::Title => "title_sort IS NULL, title_sort, album_key",
+        AlbumSort::Artist => {
+            "artist_sort IS NULL, artist_sort, title_sort IS NULL, title_sort, album_key"
+        }
         AlbumSort::Year => "year IS NULL, year, artist_norm, title_norm, album_key",
-        AlbumSort::TitleDesc => "title_norm = '', title_norm DESC, album_key",
-        AlbumSort::ArtistDesc => "artist_norm DESC, title_norm = '', title_norm, album_key",
+        AlbumSort::TitleDesc => "title_sort IS NULL, title_sort DESC, album_key",
+        AlbumSort::ArtistDesc => {
+            "artist_sort IS NULL, artist_sort DESC, title_sort IS NULL, title_sort, album_key"
+        }
         AlbumSort::YearDesc => "year IS NULL, year DESC, artist_norm, title_norm, album_key",
         AlbumSort::OldestAdded => "added_at, album_key",
         AlbumSort::RecentlyAdded => "added_at DESC, album_key DESC",
     }
+}
+
+fn sorted_album_from_row(
+    conn: &Connection,
+    row: &Row<'_>,
+    sort: AlbumSort,
+) -> rusqlite::Result<AlbumSummary> {
+    let mut album = album_from_row(conn, row)?;
+    album.index_key = match sort {
+        AlbumSort::Title | AlbumSort::TitleDesc => album.index_key,
+        AlbumSort::Artist | AlbumSort::ArtistDesc => row_bucket(row, 10)?,
+        _ => None,
+    };
+    Ok(album)
+}
+
+pub(crate) fn album_sections(conn: &Connection, sort: AlbumSort) -> Result<Vec<crate::Section>> {
+    let key = match sort {
+        AlbumSort::Title | AlbumSort::TitleDesc => "title_sort",
+        AlbumSort::Artist | AlbumSort::ArtistDesc => "artist_sort",
+        _ => return Ok(Vec::new()),
+    };
+    let desc = matches!(sort, AlbumSort::TitleDesc | AlbumSort::ArtistDesc);
+    crate::sort_index::sections(conn, "albums", key, desc, &[])
 }
 
 pub(crate) fn albums(conn: &Connection, sort: AlbumSort, page: Page) -> Result<Vec<AlbumSummary>> {
@@ -391,7 +548,9 @@ pub(crate) fn albums(conn: &Connection, sort: AlbumSort, page: Page) -> Result<V
     );
     let albums = conn
         .prepare_cached(&sql)?
-        .query_map([page.limit, page.offset], album_from_row)?
+        .query_map([page.limit, page.offset], |row| {
+            sorted_album_from_row(conn, row, sort)
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(albums)
 }
@@ -413,17 +572,121 @@ pub(crate) fn albums_by_artist(
         .prepare_cached(&sql)?
         .query_map(
             rusqlite::params![normalize(name), page.limit, page.offset],
-            album_from_row,
+            |row| sorted_album_from_row(conn, row, sort),
         )?
         .collect::<rusqlite::Result<_>>()?;
     Ok(albums)
+}
+
+// Begin with the artist index, including unnamed album groups (the partial
+// tracks_group_artist index omits those). Keep the cover lookup inside the
+// participating albums, even when SQLite has no statistics yet.
+pub(crate) fn artist_membership(view: crate::ArtistView) -> &'static str {
+    match view {
+        crate::ArtistView::Person => {
+            "track_artists p CROSS JOIN tracks t ON t.id=p.track_id WHERE p.artist_key=?1"
+        }
+        crate::ArtistView::AlbumGroup => {
+            "albums g CROSS JOIN tracks t ON t.album_key=g.album_key
+             WHERE g.artist_norm=?1 AND t.group_artist_norm=?1"
+        }
+    }
+}
+
+pub(crate) const ARTIST_MEMBER_AVAILABLE: &str = "t.available=1 AND t.hidden=0
+     AND t.root_id NOT IN (SELECT value FROM json_each(?2))
+     AND (SELECT removed FROM roots WHERE id=t.root_id)=0";
+
+fn artist_cover_sql(view: crate::ArtistView) -> String {
+    let membership = artist_membership(view);
+    format!(
+        "WITH credits AS (
+            SELECT t.album_key, COUNT(DISTINCT t.id) AS participation
+            FROM {membership}
+              AND {ARTIST_MEMBER_AVAILABLE}
+            GROUP BY t.album_key
+         )
+         SELECT a.album_key, c.id, a.title, c.cover_revision,
+                json_array(c.id,c.root_id,c.size,c.mtime_ms,c.cover_revision,
+                           c.has_embedded_art,c.has_folder_art,c.metadata_revision) AS stamp, c.root_id
+         FROM credits
+         CROSS JOIN albums a ON a.album_key=credits.album_key
+         CROSS JOIN tracks c ON c.album_key=a.album_key
+         WHERE c.available=1 AND c.hidden=0 AND (c.has_embedded_art OR c.has_folder_art)
+           AND c.root_id NOT IN (SELECT value FROM json_each(?2))
+           AND (SELECT removed FROM roots WHERE id=c.root_id)=0
+           AND c.id NOT IN (SELECT value FROM json_each(?3))
+           AND (?4 IS NULL OR a.album_key=?4)
+           AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE value=stamp)
+         ORDER BY participation DESC, a.year DESC, a.title_norm='', a.title_norm,
+                  a.album_key, c.id=a.art_track DESC, c.id
+         LIMIT 1"
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtistCoverRef {
+    pub album: AlbumKey,
+    pub track: TrackId,
+    pub title: String,
+    pub root: RootId,
+    pub cover_revision: Option<String>,
+    /// Catalog version of this particular cover source.
+    pub stamp: String,
+}
+
+pub(crate) fn artist_cover_ref(
+    conn: &Connection,
+    view: crate::ArtistView,
+    key: &str,
+    roots: &str,
+    exclude: &str,
+    fixed: Option<&str>,
+    failed: &str,
+) -> Result<Option<ArtistCoverRef>> {
+    Ok(conn
+        .prepare_cached(&artist_cover_sql(view))?
+        .query_row(
+            rusqlite::params![key, roots, exclude, fixed, failed],
+            |row| {
+                Ok(ArtistCoverRef {
+                    album: AlbumKey(row.get(0)?),
+                    track: TrackId(row.get(1)?),
+                    title: row.get(2)?,
+                    cover_revision: row.get(3)?,
+                    stamp: row.get(4)?,
+                    root: RootId(row.get(5)?),
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn artist_cover(
+    conn: &Connection,
+    view: crate::ArtistView,
+    name: &str,
+    blocked: &[RootId],
+    exclude: &[TrackId],
+) -> Result<Option<(AlbumKey, TrackId)>> {
+    let name = normalize(name);
+    let key = match view {
+        crate::ArtistView::Person => crate::person::person_key(&name),
+        crate::ArtistView::AlbumGroup => name,
+    };
+    let roots = serde_json::to_string(blocked).expect("root IDs serialize");
+    let tracks = serde_json::to_string(exclude).expect("track IDs serialize");
+    Ok(
+        artist_cover_ref(conn, view, &key, &roots, &tracks, None, "[]")?
+            .map(|cover| (cover.album, cover.track)),
+    )
 }
 
 pub(crate) fn album_summary(conn: &Connection, key: &AlbumKey) -> Result<Option<AlbumSummary>> {
     let sql = format!("SELECT {ALBUM_COLUMNS} FROM albums WHERE album_key = ?1");
     Ok(conn
         .prepare_cached(&sql)?
-        .query_row([key.as_str()], album_from_row)
+        .query_row([key.as_str()], |row| album_from_row(conn, row))
         .optional()?)
 }
 
@@ -445,8 +708,9 @@ pub(crate) fn album_tracks(conn: &Connection, key: &AlbumKey, page: Page) -> Res
 }
 
 pub(crate) fn artists(conn: &Connection, page: Page) -> Result<Vec<ArtistSummary>> {
-    let sql =
-        format!("SELECT {ARTIST_COLUMNS} FROM artists ORDER BY artist_norm LIMIT ?1 OFFSET ?2");
+    let sql = format!(
+        "SELECT {ARTIST_COLUMNS} FROM artists ORDER BY artist_sort IS NULL, artist_sort, artist_norm LIMIT ?1 OFFSET ?2"
+    );
     let artists = conn
         .prepare_cached(&sql)?
         .query_map([page.limit, page.offset], artist_from_row)?
@@ -460,7 +724,8 @@ pub(crate) fn history(conn: &Connection, page: Page) -> Result<Paged<HistoryEntr
     let items = conn
         .prepare_cached(
             "SELECT id, track_id, context, started_at, played_ms, ended_reason, origin
-             FROM play_events ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2",
+             FROM play_events WHERE ended_reason != 'failed' OR played_ms != 0
+             ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2",
         )?
         .query_map([page.limit, page.offset], |row| {
             Ok(HistoryEntry {
@@ -477,7 +742,9 @@ pub(crate) fn history(conn: &Connection, page: Page) -> Result<Paged<HistoryEntr
         })?
         .collect::<rusqlite::Result<_>>()?;
     let total: i64 = conn
-        .prepare_cached("SELECT COUNT(*) FROM play_events")?
+        .prepare_cached(
+            "SELECT COUNT(*) FROM play_events WHERE ended_reason != 'failed' OR played_ms != 0",
+        )?
         .query_row([], |row| row.get(0))?;
     Ok(Paged {
         items,
@@ -485,23 +752,15 @@ pub(crate) fn history(conn: &Connection, page: Page) -> Result<Paged<HistoryEntr
     })
 }
 
-pub(crate) const TRACK_SEARCH_COLUMNS: [&str; 5] = [
-    "title_norm",
-    "artist_norm",
-    "album_norm",
-    "album_artist_norm",
-    "genre_norm",
-];
-
 /// SQL condition: every term (parameters `first..first + terms`) occurs in one of `columns`.
 /// `instr` on normalized text is the `LIKE '%term%'` fallback without the wildcard
 /// escaping and ASCII case folding, both unnecessary here.
-fn contains_all(columns: &[&str], first: usize, terms: usize) -> String {
+fn contains_all(columns: &[&str], prefix: &str, first: usize, terms: usize) -> String {
     let mut conditions = Vec::with_capacity(terms);
     for n in first..first + terms {
         let any: Vec<String> = columns
             .iter()
-            .map(|column| format!("instr({column}, ?{n}) > 0"))
+            .map(|column| format!("instr({prefix}{column}, ?{n}) > 0"))
             .collect();
         conditions.push(format!("({})", any.join(" OR ")));
     }
@@ -525,14 +784,16 @@ pub(crate) fn search_tracks(
     conn: &Connection,
     query: &SearchQuery,
     page: Page,
+    fields: SearchFields,
 ) -> Result<Vec<Track>> {
     let short: Vec<&dyn ToSql> = query.like_terms.iter().map(|t| t as &dyn ToSql).collect();
     let limit = i64::from(page.limit);
     let offset = i64::from(page.offset);
-    let ids = match query.fts_expression(&[]) {
+    let columns = fields.track_columns();
+    let ids = match query.track_fts_expression(fields) {
         None => {
-            let in_title = contains_all(&["title_norm"], 1, short.len());
-            let anywhere = contains_all(&TRACK_SEARCH_COLUMNS, 1, short.len());
+            let in_title = contains_all(&["title_norm"], "", 1, short.len());
+            let anywhere = contains_all(columns, "", 1, short.len());
             let n = short.len() + 1;
             let mut params = short;
             params.extend([&limit as &dyn ToSql, &offset]);
@@ -553,10 +814,8 @@ pub(crate) fn search_tracks(
         }
         Some(anywhere_match) => {
             let title_match = query.fts_expression(&["title_norm"]).unwrap_or_default();
-            let columns = TRACK_SEARCH_COLUMNS.map(|c| format!("t.{c}"));
-            let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let anywhere = contains_all(&columns, 3, short.len());
-            let in_title = contains_all(&["t.title_norm"], 3, short.len());
+            let anywhere = contains_all(columns, "t.", 3, short.len());
+            let in_title = contains_all(&["title_norm"], "t.", 3, short.len());
             let n = short.len() + 3;
             let mut params: Vec<&dyn ToSql> = vec![&anywhere_match, &title_match];
             params.extend(short);
@@ -586,7 +845,11 @@ pub(crate) fn search_tracks(
 
 /// How many available tracks, albums and artists match a search, counted the way
 /// [`search_tracks`], [`search_albums`] and [`search_artists`] match.
-pub(crate) fn search_totals(conn: &Connection, query: &SearchQuery) -> Result<(u64, u64, u64)> {
+pub(crate) fn search_totals(
+    conn: &Connection,
+    query: &SearchQuery,
+    fields: SearchFields,
+) -> Result<(u64, u64, u64)> {
     let short: Vec<&dyn ToSql> = query.like_terms.iter().map(|t| t as &dyn ToSql).collect();
     let count = |sql: &str, params: &[&dyn ToSql]| -> Result<u64> {
         let n: i64 = conn
@@ -594,9 +857,10 @@ pub(crate) fn search_totals(conn: &Connection, query: &SearchQuery) -> Result<(u
             .query_row(params, |row| row.get(0))?;
         Ok(n.max(0) as u64)
     };
-    let tracks = match query.fts_expression(&[]) {
+    let columns = fields.track_columns();
+    let tracks = match query.track_fts_expression(fields) {
         None => {
-            let anywhere = contains_all(&TRACK_SEARCH_COLUMNS, 1, short.len());
+            let anywhere = contains_all(columns, "", 1, short.len());
             count(
                 &format!(
                     "SELECT COUNT(*) FROM tracks INDEXED BY tracks_search
@@ -606,9 +870,7 @@ pub(crate) fn search_totals(conn: &Connection, query: &SearchQuery) -> Result<(u
             )?
         }
         Some(anywhere_match) => {
-            let columns = TRACK_SEARCH_COLUMNS.map(|c| format!("t.{c}"));
-            let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
-            let anywhere = contains_all(&columns, 2, short.len());
+            let anywhere = contains_all(columns, "t.", 2, short.len());
             let mut params: Vec<&dyn ToSql> = vec![&anywhere_match];
             params.extend(short.iter().copied());
             count(
@@ -622,12 +884,12 @@ pub(crate) fn search_totals(conn: &Connection, query: &SearchQuery) -> Result<(u
     };
     let terms = query.all_terms();
     let params: Vec<&dyn ToSql> = terms.iter().map(|t| t as &dyn ToSql).collect();
-    let in_albums = contains_all(&["title_norm", "artist_norm"], 1, terms.len());
+    let in_albums = contains_all(&["title_norm", "artist_norm"], "", 1, terms.len());
     let albums = count(
         &format!("SELECT COUNT(*) FROM albums WHERE {in_albums}"),
         &params,
     )?;
-    let in_artists = contains_all(&["artist_norm"], 1, terms.len());
+    let in_artists = contains_all(&["artist_norm"], "", 1, terms.len());
     let artists = count(
         &format!("SELECT COUNT(*) FROM artists WHERE {in_artists}"),
         &params,
@@ -643,8 +905,8 @@ pub(crate) fn search_albums(
     page: Page,
 ) -> Result<Vec<AlbumSummary>> {
     let terms = query.all_terms();
-    let condition = contains_all(&["title_norm", "artist_norm"], 1, terms.len());
-    let in_title = contains_all(&["title_norm"], 1, terms.len());
+    let condition = contains_all(&["title_norm", "artist_norm"], "", 1, terms.len());
+    let in_title = contains_all(&["title_norm"], "", 1, terms.len());
     let limit_param = terms.len() + 1;
     let sql = format!(
         "SELECT {ALBUM_COLUMNS} FROM albums WHERE {condition}
@@ -658,7 +920,7 @@ pub(crate) fn search_albums(
     params.push(&offset);
     let albums = conn
         .prepare_cached(&sql)?
-        .query_map(params.as_slice(), album_from_row)?
+        .query_map(params.as_slice(), |row| album_from_row(conn, row))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(albums)
 }
@@ -671,7 +933,7 @@ pub(crate) fn search_artists(
     page: Page,
 ) -> Result<Vec<ArtistSummary>> {
     let terms = query.all_terms();
-    let condition = contains_all(&["artist_norm"], 1, terms.len());
+    let condition = contains_all(&["artist_norm"], "", 1, terms.len());
     let limit_param = terms.len() + 1;
     let sql = format!(
         "SELECT {ARTIST_COLUMNS} FROM artists WHERE {condition}
@@ -702,6 +964,7 @@ pub(crate) struct KnownFile {
     /// A sheet cuts the file into tracks (`tracks.hidden`).
     pub hidden: bool,
     pub artists_complete: bool,
+    pub tags_pending: bool,
 }
 
 /// What the database knows about a track of a CUE sheet, for incremental scans.
@@ -709,6 +972,7 @@ pub(crate) struct KnownFile {
 pub(crate) struct KnownCue {
     pub revision: i64,
     pub artists_complete: bool,
+    pub tags_pending: bool,
     pub id: TrackId,
     /// Its audio file as last scanned.
     pub rel_path: String,
@@ -726,6 +990,7 @@ pub(crate) struct KnownCue {
 pub(crate) struct KnownRows {
     pub files: HashMap<String, KnownFile>,
     pub cues: HashMap<(String, u32), KnownCue>,
+    pub normalized_paths: HashMap<TrackId, String>,
 }
 
 impl KnownRows {
@@ -738,7 +1003,7 @@ pub(crate) fn root_files(conn: &Connection, root: RootId) -> Result<KnownRows> {
     let mut known = KnownRows::default();
     let mut stmt = conn.prepare_cached(
         "SELECT rel_path, id, size, mtime_ms, available, has_folder_art, hidden,
-                cue_sheet, cue_number, cue_size, cue_mtime_ms, artists_parser_version, metadata_revision, COALESCE(artists_source IN ('artists_tag','artist_values','cue_performer','legacy_display','none'),0)
+                cue_sheet, cue_number, cue_size, cue_mtime_ms, artists_parser_version, metadata_revision, COALESCE(artists_source IN ('artists_tag','artist_values','cue_performer','legacy_display','none'),0), rel_path_norm, tags_pending
          FROM tracks WHERE root_id = ?1 ORDER BY (hidden=1 AND available=0) DESC,id",
     )?;
     let mut rows = stmt.query([root.0])?;
@@ -749,6 +1014,7 @@ pub(crate) fn root_files(conn: &Connection, root: RootId) -> Result<KnownRows> {
         let mtime_ms = row.get(3)?;
         let available = row.get(4)?;
         let has_folder_art = row.get(5)?;
+        known.normalized_paths.insert(id, row.get(14)?);
         match row.get::<_, Option<String>>(7)? {
             None => {
                 let hidden = row.get(6)?;
@@ -756,6 +1022,7 @@ pub(crate) fn root_files(conn: &Connection, root: RootId) -> Result<KnownRows> {
                     rel_path,
                     KnownFile {
                         revision: row.get(12)?,
+                        tags_pending: row.get(15)?,
                         id,
                         size,
                         mtime_ms,
@@ -773,6 +1040,7 @@ pub(crate) fn root_files(conn: &Connection, root: RootId) -> Result<KnownRows> {
                     (sheet, number),
                     KnownCue {
                         revision: row.get(12)?,
+                        tags_pending: row.get(15)?,
                         artists_complete: row.get::<_, bool>(13)?
                             && row.get::<_, i64>(11)? >= crate::person::PARSER_VERSION,
                         id,
@@ -793,19 +1061,40 @@ pub(crate) fn root_files(conn: &Connection, root: RootId) -> Result<KnownRows> {
 
 /// Only available, visible tracks contribute to person counts. The relation primary key
 /// deduplicates people within a track; album keys are counted independently.
-const PERSON_COUNTS: &str = r#"
+pub(crate) const PERSON_COUNTS: &str = r#"
 SELECT p.key, MIN(a.name) AS name, p.name_norm,
 COUNT(DISTINCT t.album_key) AS album_count,
-COUNT(*) AS track_count
+COUNT(*) AS track_count,
+COALESCE(MIN(CASE WHEN t.artist_norm=p.name_norm AND t.sort_tag_mask & 2 THEN t.artist_sort END),
+         MIN(a.name_sort)) AS artist_sort
 FROM person_artists p
 JOIN track_artists a ON a.artist_key=p.key
 JOIN tracks t ON t.id=a.track_id
 WHERE t.available=1 AND t.hidden=0
 "#;
 
+pub(crate) fn artist_sections(
+    conn: &Connection,
+    view: crate::ArtistView,
+) -> Result<Vec<crate::Section>> {
+    match view {
+        crate::ArtistView::AlbumGroup => {
+            crate::sort_index::sections(conn, "artists", "artist_sort", false, &[])
+        }
+        crate::ArtistView::Person => crate::sort_index::sections(
+            conn,
+            &format!("({PERSON_COUNTS} GROUP BY p.key)"),
+            "artist_sort",
+            false,
+            &[],
+        ),
+    }
+}
+
 fn person_summary(row: &Row<'_>) -> rusqlite::Result<ArtistSummary> {
     Ok(ArtistSummary {
         key: Some(row.get(0)?),
+        index_key: crate::sort_index::index_key(row.get::<_, Option<Vec<u8>>>(5)?.as_deref()),
         name: row.get(1)?,
         album_count: row.get(3)?,
         track_count: row.get(4)?,
@@ -818,7 +1107,7 @@ pub(crate) fn person_artists(
     query: Option<&SearchQuery>,
 ) -> Result<Paged<ArtistSummary>> {
     let terms = query.map(SearchQuery::all_terms).unwrap_or_default();
-    let condition = contains_all(&["p.name_norm"], 1, terms.len());
+    let condition = contains_all(&["name_norm"], "p.", 1, terms.len());
     let base = format!("{PERSON_COUNTS} AND {condition} GROUP BY p.key");
     let mut params: Vec<rusqlite::types::Value> =
         terms.into_iter().map(|s| s.to_owned().into()).collect();
@@ -828,7 +1117,7 @@ pub(crate) fn person_artists(
     let order = if query.is_some() {
         "track_count DESC, name_norm"
     } else {
-        "name_norm"
+        "artist_sort IS NULL, artist_sort, name_norm"
     };
     let mut total = 0i64;
     let mut items = Vec::new();
@@ -838,7 +1127,7 @@ pub(crate) fn person_artists(
     let mut rows = stmt.query(params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
         items.push(person_summary(row)?);
-        total = row.get(5)?;
+        total = row.get(6)?;
     }
     if items.is_empty() {
         total = conn
@@ -870,13 +1159,15 @@ pub(crate) fn person_albums(
             "SELECT {ALBUM_COLUMNS} FROM albums WHERE {condition} ORDER BY {} LIMIT ?2 OFFSET ?3",
             album_order(sort)
         ))?
-        .query_map(
-            rusqlite::params![key, page.limit, page.offset],
-            album_from_row,
-        )?
+        .query_map(rusqlite::params![key, page.limit, page.offset], |row| {
+            sorted_album_from_row(conn, row, sort)
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Paged {
         items,
         total: total as u64,
     })
 }
+
+#[cfg(all(test, feature = "desktop-fs"))]
+mod artist_cover_tests;

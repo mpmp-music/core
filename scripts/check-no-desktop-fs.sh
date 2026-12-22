@@ -145,6 +145,9 @@ fn main() {
 }
 RS
     fi
+    # The same dependency versions as the workspace. A new resolution would refuse a locked version that
+    # was yanked later. Features still come from the consumer's own manifest.
+    cp "$root/Cargo.lock" "$consumer/$package/Cargo.lock"
     run build --offline --manifest-path "$consumer/$package/Cargo.toml"
     assert_tree --manifest-path "$consumer/$package/Cargo.toml"
     if [[ $package == mpmp-library ]]; then

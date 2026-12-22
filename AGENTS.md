@@ -4,7 +4,7 @@ Instructions for AI coding agents working in this repository. Human contributors
 
 ## Project
 
-mpmp core is the platform-independent Rust core of a local music player: playback (Symphonia decoding, gapless, resampling, output abstraction), a SQLite music library, permissions for agents, and one JSON contract (API 1.0) shared by every client. One actor thread owns the state; clients hold a `CoreHandle`. Rust 1.90 or newer, edition 2024, licensed MIT OR Apache-2.0.
+mpmp core is the platform-independent Rust core of a local music player: playback (Symphonia decoding, gapless, resampling, output abstraction), a SQLite music library, permissions for agents, and one JSON contract (API 1.2) shared by every client. One actor thread owns the state; clients hold a `CoreHandle`. Rust 1.90 or newer, edition 2024, licensed MIT OR Apache-2.0.
 
 ## Layout
 
@@ -44,7 +44,7 @@ bash scripts/check-long-lines.sh
 
 ## Hard rules
 
-1. **The API 1.0 contract and its golden set are frozen.** Never edit `crates/core/tests/golden/v1.0/` or the digests in `crates/core/tests/contract_golden/frozen_manifest.rs`. Leave `UPDATE_SCHEMA` and `UPDATE_GOLDEN` unset in ordinary runs; setting either, even to `0`, writes files. A contract change bumps `CONTRACT_MINOR`, adds only compatible fields, messages, or capabilities, regenerates `current/` and the schema explicitly, adds a new frozen set with its manifest entry, and is recorded in `docs/api-v1-changes.md`. Follow [docs/api-v1-freeze.md](docs/api-v1-freeze.md) exactly.
+1. **The API 1.0 and 1.1 contracts and their golden sets are frozen.** Never edit `crates/core/tests/golden/v1.0/`, `v1.1/` or the digests in `crates/core/tests/contract_golden/frozen_manifest.rs`. Leave `UPDATE_SCHEMA` and `UPDATE_GOLDEN` unset in ordinary runs; setting either, even to `0`, writes files. A contract change bumps `CONTRACT_MINOR`, adds only compatible fields, messages, or capabilities, regenerates `current/` and the schema explicitly, adds a new frozen set with its manifest entry, and is recorded in `docs/api-v1-changes.md`. Follow [docs/api-v1-freeze.md](docs/api-v1-freeze.md) exactly.
 2. **Schema 1 is published.** Do not change `crates/library/src/db/schema/v1.sql` or its DDL fingerprint (`a0c2e40b…` in `crates/library/src/db/schema.rs`), the database identity (`user_version=1`, `application_id` `MPMP`), or the guarded one-time relabel with its verified backup and refusal paths. See the [storage guide](docs/design/storage.md).
 3. **Respect the storage boundary.** `mpmp-library` and `mpmp-core` reach files through the `mpmp-storage` traits and core's `Locations`. Desktop file system code belongs in `mpmp-fs-desktop` or behind `#[cfg(feature = "desktop-fs")]`. With the feature off, missing backends must be refused explicitly, never replaced by a default path or a default allow.
 4. **Keep file writes recoverable.** Tag and cover edits use durable replacement with recovery paths. Undo and redo of a new tag edit must restore the whole file byte for byte. Changes to these writes, their intent format, or crash recovery need regression tests. See [media resources](docs/design/media-resources.md).

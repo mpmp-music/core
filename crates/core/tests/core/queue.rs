@@ -123,12 +123,7 @@ fn c3_a_failing_first_track_is_skipped_and_the_queue_still_changes() {
     );
     assert_eq!(heard_tracks(&h), [1]);
     let plays = h.catalog.plays.lock().unwrap().clone();
-    assert!(
-        plays
-            .iter()
-            .any(|p| p.track == TrackId(9) && p.ended == EndReason::Failed),
-        "{plays:?}"
-    );
+    assert!(plays.iter().all(|p| p.track != TrackId(9)), "{plays:?}");
 }
 
 #[test]
@@ -185,6 +180,11 @@ fn queue_changed_follows_the_summary() {
             current_index: Some(0),
             next_entry: Some(receipt.created_entries[1]),
             natural_next_entry: Some(receipt.created_entries[1]),
+            failed_upcoming: vec![],
+            context: Some(QueueContextInfo {
+                kind: QueueContextKind::Album,
+                label: Some("sine".into()),
+            }),
         }
     );
     // The next track: only the current index changes, and it is announced (no origin:
@@ -417,7 +417,7 @@ fn queue_candidates_follow_shuffle_and_notify_without_editing_revision() {
     assert!(
         h.drain()
             .iter()
-            .any(|e| matches!(e.event, Event::QueueChanged { queue } if queue == one))
+            .any(|e| matches!(&e.event, Event::QueueChanged { queue } if queue == &one))
     );
     h.ok(Command::Remove {
         entries: vec![ids[0]],

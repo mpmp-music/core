@@ -92,6 +92,135 @@ fn manual(lib: &Library, name: &str) -> PlaylistId {
         .value
 }
 
+#[test]
+fn manual_playlist_covers_follow_item_order_and_library_artwork() {
+    let f = fixture();
+    let lib = &f.lib;
+    let records = [
+        ("Artist", "Shared", false, false),
+        ("Artist", "Shared", true, false),
+        ("Artist", "Shared", true, false),
+        ("Other", "Shared", false, true),
+        ("Artist", "Third", true, false),
+        ("Artist", "Fourth", true, false),
+        ("Artist", "Fifth", true, false),
+    ];
+    let track = |i: usize, embedded, folder| {
+        let (artist, album, _, _) = records[i];
+        let mut m = meta(&format!("t{i}"), artist, album);
+        m.track_no = Some(i as u32 + 1);
+        m.has_embedded_art = embedded;
+        let mut r = record(f.root, &format!("{i}.flac"), m);
+        r.has_folder_art = folder;
+        r
+    };
+    upsert(
+        lib,
+        records
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, embedded, folder))| track(i, embedded, folder))
+            .collect(),
+    );
+    let (rows, _) = lib
+        .tracks_query(&by_track_no(Filter::All), ALL, &[])
+        .unwrap();
+    let ids: Vec<_> = rows.into_iter().map(|r| r.track.id).collect();
+    let p = manual(lib, "covers");
+    let check = |indexes: &[usize]| {
+        let covers: Vec<_> = indexes.iter().map(|&i| ids[i]).collect();
+        let (summaries, _) = lib.playlists(false, ALL).unwrap();
+        assert_eq!(summaries[0].cover_tracks, covers);
+        let (summary, _) = lib.playlist_page(p, Page::new(0, 0), &[]).unwrap().unwrap();
+        assert_eq!(summary.cover_tracks, covers);
+    };
+    check(&[]);
+    let (items, rev) = lib.add_to_playlist(p, &ids, None, None, UI).unwrap().value;
+    check(&[1, 3, 4, 5]);
+    let rev = lib
+        .move_playlist_item(p, items[6], 0, Some(rev), UI)
+        .unwrap()
+        .value;
+    check(&[6, 1, 3, 4]);
+    let (_, rev) = lib
+        .remove_from_playlist(p, &[items[1]], Some(rev), UI)
+        .unwrap()
+        .value;
+    check(&[6, 2, 3, 4]);
+    let mut updated = track(0, true, false);
+    updated.mtime_ms += 1;
+    upsert(lib, vec![updated]);
+    assert_eq!(revision(lib, p), rev);
+    check(&[6, 0, 3, 4]);
+    write(
+        lib,
+        f.root,
+        ScanBatch {
+            unavailable: vec![ids[0]],
+            ..ScanBatch::default()
+        },
+    );
+    check(&[6, 2, 3, 4]);
+}
+
+#[test]
+fn smart_playlist_covers_follow_saved_order_and_result_limits() {
+    let f = fixture();
+    let lib = &f.lib;
+    upsert(
+        lib,
+        (0..258)
+            .map(|i| {
+                let album = match i {
+                    0..=254 => "A",
+                    255 => "B",
+                    256 => "C",
+                    _ => "D",
+                };
+                let mut m = meta(&format!("t{i:03}"), "Artist", album);
+                m.has_embedded_art = i >= 254;
+                m.track_no = Some(i + 1);
+                record(f.root, &format!("{i:03}.flac"), m)
+            })
+            .collect(),
+    );
+    let (rows, _) = lib
+        .tracks_query(&by_track_no(Filter::All), ALL, &[])
+        .unwrap();
+    let ids: Vec<_> = rows.into_iter().map(|r| r.track.id).collect();
+    let p = lib
+        .create_playlist(
+            "smart",
+            PlaylistKind::Smart {
+                query: TrackQuery::default(),
+                max_tracks: None,
+            },
+            UI,
+        )
+        .unwrap()
+        .value;
+    let covers = || lib.playlist(p).unwrap().unwrap().cover_tracks;
+    assert_eq!(covers(), ids[254..256]);
+    let mut query = by_track_no(Filter::All);
+    query.sort[0].descending = true;
+    lib.set_smart_query(p, query, Some(3), Some(0), UI).unwrap();
+    assert_eq!(covers(), [ids[257], ids[256], ids[255]]);
+
+    // Populate the cache, then change an artwork flag without editing the playlist.
+    let updated = ids[257];
+    lib.inner()
+        .writer
+        .run_data(move |conn| {
+            conn.execute(
+                "UPDATE tracks SET has_embedded_art = 0 WHERE id = ?1",
+                [updated.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(covers(), [ids[256], ids[255]]);
+}
+
 /// Track ids of a playlist's entries, in order.
 fn tracks_of(lib: &Library, id: PlaylistId) -> Vec<TrackId> {
     let (_, entries, total) = lib.playlist_items(id, ALL, &[]).unwrap();
@@ -1099,7 +1228,7 @@ fn expiry_clock_conflict(old_age: i64, recent_in: i64, wall_elapsed: i64, mono_e
         "host preflight must reject"
     );
     let mut conn = rusqlite::Connection::open(lib.inner().pool.path()).unwrap();
-    let counts = lib.inner().smart_counts.at_current_version();
+    let counts = lib.inner().playlist_stats.at_current_version();
     assert!(matches!(
         playlist::purge_guarded_with_clock(
             &mut conn,
@@ -1185,7 +1314,7 @@ fn expiry_cleanup_gradual_clock_corrections_pass_preflight_and_transaction() {
                     "normal {direction:+} {ppm} ppm correction after {elapsed} ms"
                 );
                 let mut conn = rusqlite::Connection::open(lib.inner().pool.path()).unwrap();
-                let counts = lib.inner().smart_counts.at_current_version();
+                let counts = lib.inner().playlist_stats.at_current_version();
                 let done = playlist::purge_guarded_with_clock(
                     &mut conn,
                     &expected,

@@ -6,7 +6,7 @@ The platform-independent Rust core of **mpmp** (*my personal music player*), a l
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![MSRV: Rust 1.90](https://img.shields.io/badge/MSRV-1.90-orange.svg)](Cargo.toml)
-[![API: 1.0](https://img.shields.io/badge/API-1.0-green.svg)](docs/api-v1-freeze.md)
+[![API: 1.2](https://img.shields.io/badge/API-1.2-green.svg)](docs/api-v1-freeze.md)
 
 ## Overview
 
@@ -14,12 +14,12 @@ mpmp core is the engine behind a player, not a player app. A host process embeds
 
 ## Features
 
-- **Playback**: FLAC, MP3, AAC/M4A, ALAC, Ogg Vorbis, WAV, and AIFF, decoded by [Symphonia](https://github.com/pdeljanov/Symphonia), with gapless transitions, resampling, ReplayGain and measured loudness, output device selection, stop-after-current, and a sleep timer. Opus is not decoded, including Opus in an Ogg container.
+- **Playback**: FLAC, MP3, AAC-LC (including M4A), ALAC, Ogg Vorbis, WAV, and AIFF, decoded by [Symphonia](https://github.com/pdeljanov/Symphonia), with gapless transitions, resampling, ReplayGain and measured loudness, output device selection, stop-after-current, and a sleep timer. AAC-LC is decoded in mono and stereo; HE-AAC and multichannel AAC are not. Opus is not decoded, including Opus in an Ogg container.
 - **Signal path reporting**: each stage that touches the audio is reported, with a bit-perfect verdict of yes, no, or uncertain and its reasons.
 - **Library**: SQLite catalog with folder scanning, CUE sheets, multi-artist tags, smart playlists, M3U import and export, lyrics, waveforms, play history, and ratings.
 - **Safe file edits**: tag edits and embedded cover replacement use recoverable file replacement. Undoing and redoing a new tag edit restores the whole file byte for byte.
 - **Undo journal**: library changes are recorded as actions that can be listed and undone.
-- **One contract**: API 1.0 with a generated JSON Schema, normative guarantees, and golden examples. Each minor version is frozen.
+- **One contract**: API 1.2 with a generated JSON Schema, normative guarantees, and golden examples. A minor version is frozen when it is released: 1.0 and 1.1 are frozen, 1.2 is still in development.
 - **Agent permissions**: every command has a default policy per origin, which the user can widen or narrow for each agent. Permanent deletion never happens without the user's confirmation. `player-mcp` connects MCP clients.
 
 ## Architecture
@@ -73,9 +73,9 @@ cargo run -p mpmp-core --example embed -- ~/Music
 Output for a folder with two tracks:
 
 ```text
-API 1.0, state Stopped, 0 queue entries
+API 1.2, state Stopped, 0 queue entries
 scan: {"type":"completed","report":{"type":"scan","added_count":2,"updated_count":0,"restored_count":0,"removed_count":0,"error_count":0,"first_errors":[]}}
-root: /home/me/Music (2 tracks)
+root: /example/Music (2 tracks)
 {"request_id":2,"result":{"type":"ok","changed":true,"queue_revision":1795172246544}}
 tracks in library: 2
 ```
@@ -88,10 +88,10 @@ The crates are not published to crates.io. Depend on them through Git, pinned to
 
 ```toml
 [dependencies]
-mpmp-core = { git = "https://github.com/mpmp-music/core", tag = "v0.1.0" }
-mpmp-engine = { git = "https://github.com/mpmp-music/core", tag = "v0.1.0" }
-mpmp-library = { git = "https://github.com/mpmp-music/core", tag = "v0.1.0" }
-mpmp-media-io = { git = "https://github.com/mpmp-music/core", tag = "v0.1.0" }
+mpmp-core = { git = "https://github.com/mpmp-music/core", tag = "v0.2.0" }
+mpmp-engine = { git = "https://github.com/mpmp-music/core", tag = "v0.2.0" }
+mpmp-library = { git = "https://github.com/mpmp-music/core", tag = "v0.2.0" }
+mpmp-media-io = { git = "https://github.com/mpmp-music/core", tag = "v0.2.0" }
 ```
 
 All crates in the workspace share one version, so pin every one of them to the same tag. To try unreleased changes, use `rev = "<commit>"` instead.
@@ -209,7 +209,7 @@ Adapters for other languages and processes use `execute_json` and `query_json`. 
 The same `add_root` request as JSON, with its response:
 
 ```json
-{"request_id":22,"idempotency_key":"ui-add-root-1","command":{"type":"add_root","path":"/home/me/Music"}}
+{"request_id":22,"idempotency_key":"ui-add-root-1","command":{"type":"add_root","path":"/example/Music"}}
 {"request_id":22,"result":{"type":"ok","changed":true,"queue_revision":1792500000021,"root":3,"job":7,"action":5120}}
 ```
 
@@ -237,12 +237,12 @@ See the [MCP setup guide](docs/agents/mcp-setup.md) for client configuration and
 | Validation and code generation | [`docs/contract.schema.json`](docs/contract.schema.json), generated from the Rust types; not meant for reading by hand |
 | Versioning and compatibility | [Freeze policy](docs/api-v1-freeze.md) and [changes](docs/api-v1-changes.md) |
 
-The frozen part of API 1.0 is the JSON wire format and the guarantees, not the Rust signatures.
+The API freeze covers the JSON wire format and its guarantees. Rust signatures can change.
 
 ## Status
 
-- API **1.0**, database schema **1**, version **0.1.0**. This first public release is source only; see the [release notes](https://github.com/mpmp-music/core/releases/tag/v0.1.0).
-- Platforms: Windows, macOS, and Linux. Older development databases are handled as described in the [storage guide](docs/design/storage.md).
+- API **1.2** (in development; 1.0 and 1.1 are frozen), database schema **7**, version **0.2.0**. This is a source release; see the [release notes](https://github.com/mpmp-music/core/releases/tag/v0.2.0).
+- Platforms: Windows, macOS, and Linux. [mpmp for Android](https://github.com/mpmp-music/android) uses the core with its own storage backend. Older development databases are handled as described in the [storage guide](docs/design/storage.md).
 
 ## Documentation
 

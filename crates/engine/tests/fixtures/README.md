@@ -95,3 +95,17 @@ Digests identify the committed files; regeneration may depend on the recorded FF
 | `sine44_full.ogg` | `614b4550074934d11143d6e27b0d2fe4ba872ab7f12c1e78c26fafd64d10a8dc` |
 | `sine48.flac` | `945111baaf63289fd98924b9dd5977c2c1117bb6566f87fee7524d6f644777e3` |
 | `sine48.mp3` | `70673b8c1b63dbae59fa900b43ce2c7ee1d37cc1035471da5f1df9d8ddc8d1f1` |
+
+## Resume fixtures (`resume-music-*`)
+
+These are synthetic, music-like signals (chords with an envelope, noise transients, and changing dynamics) used by the loudness resume tests. The generators are in `generators/` (Python with ctypes):
+- `libmp3lame` encodes the MP3s;
+- `libsndfile` encodes the Ogg Vorbis;
+- the ALAC-in-MP4 is assembled by hand from verbatim packets.
+
+| File | Content |
+|---|---|
+| `resume-music-48.mp3` | MPEG-1 44.1 kHz stereo, 48 kbit/s CBR |
+| `resume-music-8.mp3` | MPEG-2 24 kHz stereo, 8 kbit/s CBR: a reservoir stress case |
+| `resume-music.ogg` | Vorbis 44.1 kHz stereo |
+| `resume-music-alac.m4a` | ALAC 8 kHz, verbatim packets |

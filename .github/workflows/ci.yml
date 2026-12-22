@@ -18,6 +18,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Refuse an export preview
+        shell: bash
+        run: test ! -e PREVIEW-DO-NOT-PUBLISH.txt
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

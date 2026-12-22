@@ -2,6 +2,19 @@ use super::*;
 use crate::journal;
 
 impl Library {
+    pub fn set_album_work_grouping(
+        &self,
+        album: &crate::AlbumKey,
+        mode: crate::WorkGrouping,
+        meta: ActionMeta<'_>,
+    ) -> Result<Done<()>> {
+        let album = album.clone();
+        let meta = meta.owned();
+        self.inner
+            .writer
+            .run_data(move |conn| crate::works::set_mode(conn, &album, mode, meta.meta()))
+    }
+
     /// Sets (1–5 stars) or clears (`None`) the rating of tracks; stored in the database
     /// only. Unknown ids and tracks that already have that rating are left out: the tracks
     /// that changed, in request order (none: no action). One transaction, recorded as one
@@ -79,6 +92,7 @@ impl Library {
                     tracks: report.written,
                     playlists: Vec::new(),
                     roots: Vec::new(),
+                    albums: false,
                 },
                 action: Some(action),
             });
@@ -96,6 +110,7 @@ impl Library {
                     tracks: report.written,
                     playlists: Vec::new(),
                     roots: Vec::new(),
+                    albums: false,
                 },
                 action: Some(action),
             });

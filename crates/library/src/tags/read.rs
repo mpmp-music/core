@@ -4,7 +4,7 @@
 use mpmp_test_support::client_parity;
 
 use std::fs::File;
-use std::io::{BufReader, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 use encoding_rs::Encoding;
@@ -26,8 +26,11 @@ use lofty::ogg::{OpusFile, SpeexFile, VorbisFile};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag, TagType};
 
+use crate::metadata::artist_tags::{self, ALBUM_ARTIST_ID, ARTIST_ID, ArtistMbid};
 use crate::tags::encoding::{is_latin1_mojibake_candidate, repair_latin1_text};
 use crate::types::ReplayGain;
+
+mod pictures;
 
 /// Everything the library stores about a file's contents.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -35,8 +38,20 @@ pub(crate) struct TrackMeta {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub artists: Option<crate::person::ArtistList>,
+    pub artist_mbids: Vec<ArtistMbid>,
     pub album: Option<String>,
     pub album_artist: Option<String>,
+    pub title_sort: Option<String>,
+    pub artist_sort: Option<String>,
+    pub album_sort: Option<String>,
+    pub album_artist_sort: Option<String>,
+    pub composer: Option<String>,
+    pub work: Option<String>,
+    pub id3_work: Option<String>,
+    pub movement: Option<String>,
+    pub movement_no: Option<u32>,
+    pub movement_total: Option<u32>,
+    pub show_movement: bool,
     pub genre: Option<String>,
     pub year: Option<i32>,
     pub track_no: Option<u32>,
@@ -107,8 +122,36 @@ pub(crate) fn read_track(
     path: &Path,
     forced: Option<&'static Encoding>,
 ) -> Result<TrackMeta, TagError> {
-    let options = ParseOptions::new();
-    let reader = BufReader::new(File::open(path)?);
+    read_track_from(File::open(path)?, forced, ParseOptions::new())
+}
+
+pub(crate) fn read_scan_track(
+    file: impl Read + Seek,
+    forced: Option<&'static Encoding>,
+    picture_bytes_skipped: &mut u64,
+    properties: bool,
+) -> Result<TrackMeta, TagError> {
+    let file = pictures::PictureInput::new(file)?;
+    *picture_bytes_skipped = file.skipped_bytes();
+    let skip_cover_art = *picture_bytes_skipped != 0;
+    let has_picture = file.has_picture();
+    let mut meta = read_track_from(
+        file,
+        forced,
+        ParseOptions::new()
+            .read_cover_art(properties && !skip_cover_art)
+            .read_properties(properties),
+    )?;
+    meta.has_embedded_art |= has_picture;
+    Ok(meta)
+}
+
+fn read_track_from(
+    file: impl Read + Seek,
+    forced: Option<&'static Encoding>,
+    options: ParseOptions,
+) -> Result<TrackMeta, TagError> {
+    let reader = BufReader::new(file);
     let probe = Probe::new(reader).options(options).guess_file_type()?;
     let mut mp4_codec = None;
     let mut embedded_cue = None;
@@ -160,14 +203,19 @@ const MASK_FRAMES: [&str; 5] = ["TIT2", "TPE1", "TALB", "TPE2", "TCON"];
 pub(crate) struct RawTags {
     /// ID3v2 text fields stored as Latin-1.
     latin1: Latin1Mask,
+    id3_work: Option<(String, bool)>,
+    show_movement: bool,
     /// Format-aware values; None falls back to unified tags for other formats.
     person_values: Option<Vec<(String, String, bool)>>,
     /// Non-MP4 secondary tags may supply an otherwise absent ARTIST.
     person_artist_fallback: bool,
+    musicbrainz: Vec<(&'static str, String)>,
     /// ID3v2 frame ids (and TXXX descriptions) stored as Latin-1.
     latin1_frames: HashSet<String>,
     /// Encodings of comment/lyrics items, which can share a key across encodings.
     text_encodings: HashMap<(ItemKey, String), VecDeque<bool>>,
+    mp4_movement_no: Option<u32>,
+    mp4_movement_total: Option<u32>,
     /// Items lofty's unified mapping drops: `(KEY, value, stored as Latin-1)`.
     unmapped: Vec<(String, String, bool)>,
 }
@@ -186,6 +234,69 @@ impl RawTags {
         }
     }
 
+    fn artist_mbids(
+        &self,
+        meta: &TrackMeta,
+        encoding: Option<&'static Encoding>,
+    ) -> Vec<ArtistMbid> {
+        let Some(values) = &self.person_values else {
+            return Vec::new();
+        };
+        let names = |key| -> Vec<String> {
+            values
+                .iter()
+                .filter(|(k, _, _)| k == key)
+                .map(|(_, v, latin1)| decode_tag_text(v, *latin1, encoding))
+                .collect()
+        };
+        let ids = |key| -> Vec<&str> {
+            self.musicbrainz
+                .iter()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        let primary = names("ARTIST");
+        let explicit = names("ARTISTS");
+        let track_names = match meta.artists.as_ref().map(|a| &a.source) {
+            Some(crate::ArtistListSource::ArtistsTag)
+                if primary.len() <= 1
+                    || primary
+                        .iter()
+                        .map(|s| crate::normalize(s))
+                        .eq(explicit.iter().map(|s| crate::normalize(s))) =>
+            {
+                explicit
+            }
+            Some(crate::ArtistListSource::ArtistValues) => {
+                let primary = primary.iter().map(String::as_str).collect::<Vec<_>>();
+                crate::person::split_credits(&primary, ids(ARTIST_ID).len())
+            }
+            _ => Vec::new(),
+        };
+        let mut pairs = artist_tags::pair(artist_tags::TRACK, &track_names, &ids(ARTIST_ID));
+        let albums = names("ALBUMARTIST");
+        // The album grouping may come from a different tag source. Require its
+        // displayed artist to agree with the first raw value before using any IDs.
+        if albums
+            .first()
+            .zip(meta.album_artist.as_ref())
+            .is_some_and(|(raw, display)| crate::normalize(raw) == crate::normalize(display))
+        {
+            pairs.extend(artist_tags::pair(
+                artist_tags::ALBUM,
+                &albums,
+                &ids(ALBUM_ARTIST_ID),
+            ));
+        }
+        pairs
+    }
+
+    fn push_mbid(&mut self, key: &'static str, value: &str, split: impl Fn(char) -> bool) {
+        self.musicbrainz
+            .extend(value.split(split).map(|s| (key, s.to_owned())));
+    }
+
     fn artists(
         &self,
         tags: &[(String, String)],
@@ -193,7 +304,11 @@ impl RawTags {
         display: Option<&str>,
     ) -> crate::person::ArtistList {
         let Some(values) = &self.person_values else {
-            return crate::person::ArtistList::from_tags(tags, display);
+            return crate::person::ArtistList::from_tags(
+                tags,
+                display,
+                crate::person::artist_ids(tags),
+            );
         };
         let mut values = values
             .iter()
@@ -229,12 +344,13 @@ impl RawTags {
         }
         // A missing declaration in a typed format means no people, even if an unrelated
         // MP4 namespace has an ARTISTS item in the general tag listing.
-        crate::person::ArtistList::from_tags(&values, None)
+        let ids = self.musicbrainz.iter().filter(|(k, _)| *k == ARTIST_ID);
+        crate::person::ArtistList::from_tags(&values, None, ids.count())
     }
 }
 
 fn read_typed<F: AudioFile>(
-    probe: Probe<BufReader<File>>,
+    probe: Probe<BufReader<impl Read + Seek>>,
     options: ParseOptions,
     raw: impl FnOnce(&F) -> RawTags,
 ) -> Result<(TaggedFile, RawTags), TagError> {
@@ -243,6 +359,23 @@ fn read_typed<F: AudioFile>(
     let file = F::read_from(&mut reader, options)?;
     let raw = raw(&file);
     Ok((file.into(), raw))
+}
+
+pub(crate) fn musicbrainz_key(name: &str) -> Option<&'static str> {
+    match name.to_ascii_uppercase().replace(' ', "_").as_str() {
+        ARTIST_ID | "MUSICBRAINZ_ARTIST_ID" => Some(ARTIST_ID),
+        ALBUM_ARTIST_ID | "MUSICBRAINZ_ALBUM_ARTIST_ID" => Some(ALBUM_ARTIST_ID),
+        "MUSICBRAINZ_TRACKID" | "MUSICBRAINZ_TRACK_ID" => Some("MUSICBRAINZ_TRACKID"),
+        "MUSICBRAINZ_RELEASETRACKID" | "MUSICBRAINZ_RELEASE_TRACK_ID" => {
+            Some("MUSICBRAINZ_RELEASETRACKID")
+        }
+        "MUSICBRAINZ_ALBUMID" | "MUSICBRAINZ_ALBUM_ID" => Some("MUSICBRAINZ_ALBUMID"),
+        "MUSICBRAINZ_RELEASEGROUPID" | "MUSICBRAINZ_RELEASE_GROUP_ID" => {
+            Some("MUSICBRAINZ_RELEASEGROUPID")
+        }
+        "MUSICBRAINZ_WORKID" | "MUSICBRAINZ_WORK_ID" => Some("MUSICBRAINZ_WORKID"),
+        _ => None,
+    }
 }
 
 pub(crate) fn raw_id3v2(tag: Option<&Id3v2Tag>) -> RawTags {
@@ -260,8 +393,14 @@ pub(crate) fn raw_id3v2(tag: Option<&Id3v2Tag>) -> RawTags {
             Frame::Text(text) => {
                 let id = frame.id().as_str();
                 let latin1 = text.encoding == TextEncoding::Latin1;
+                if id == "TIT1" && raw.id3_work.is_none() {
+                    raw.id3_work = clean(&text.value).map(|value| (value, latin1));
+                }
                 if id == "TPE1" {
                     raw.push_person("ARTIST", &text.value, latin1, split_nul);
+                }
+                if id == "TPE2" {
+                    raw.push_person("ALBUMARTIST", &text.value, latin1, split_nul);
                 }
                 if latin1 {
                     raw.latin1_frames.insert(id.to_owned());
@@ -295,7 +434,20 @@ pub(crate) fn raw_id3v2(tag: Option<&Id3v2Tag>) -> RawTags {
                     }
                 }
             }
+            Frame::UniqueFileIdentifier(frame) if frame.owner == "http://musicbrainz.org" => {
+                if let Ok(value) = std::str::from_utf8(&frame.identifier)
+                    && artist_tags::mbid(value).is_some()
+                {
+                    raw.push_mbid("MUSICBRAINZ_TRACKID", value, |_| false);
+                }
+            }
             Frame::UserText(text) => {
+                if let Some(key) = musicbrainz_key(&text.description) {
+                    raw.push_mbid(key, &text.content, |c| {
+                        c == '\0' || (c == '/' && tag.original_version() == Id3v2Version::V3)
+                    });
+                    continue;
+                }
                 let latin1 = text.encoding == TextEncoding::Latin1;
                 if text.description.eq_ignore_ascii_case("ARTISTS") {
                     if tag.original_version() == Id3v2Version::V3 {
@@ -330,7 +482,15 @@ pub(crate) fn raw_vorbis(tag: &VorbisComments) -> RawTags {
         ..RawTags::default()
     };
     for (key, value) in tag.items() {
-        if key.eq_ignore_ascii_case("ARTISTS") || key.eq_ignore_ascii_case("ARTIST") {
+        raw.show_movement |= key.eq_ignore_ascii_case("SHOWMOVEMENT") && is_true(value);
+        if let Some(key) = musicbrainz_key(key) {
+            raw.push_mbid(key, value, |_| false);
+            continue;
+        }
+        if ["ARTISTS", "ARTIST", "ALBUMARTIST"]
+            .iter()
+            .any(|k| key.eq_ignore_ascii_case(k))
+        {
             raw.push_person(&key.to_ascii_uppercase(), value, false, false);
         }
         if ItemKey::from_key(TagType::VorbisComments, key).is_none() && !key.contains(':') {
@@ -344,10 +504,26 @@ pub(crate) fn raw_vorbis(tag: &VorbisComments) -> RawTags {
 pub(crate) fn raw_ilst(tag: &Ilst) -> RawTags {
     let mut raw = RawTags {
         person_values: Some(Vec::new()),
+        show_movement: tag.is_show_work(),
         ..RawTags::default()
     };
     for atom in tag {
+        if let AtomIdent::Freeform { mean, name } = atom.ident()
+            && mean.as_ref() == "com.apple.iTunes"
+            && let Some(key) = musicbrainz_key(name)
+        {
+            for data in atom.data() {
+                match data {
+                    AtomData::UTF8(value) | AtomData::UTF16(value) => {
+                        raw.push_mbid(key, value, |c| c == '\0')
+                    }
+                    _ => raw.push_mbid(key, "", |_| false),
+                }
+            }
+            continue;
+        }
         let person_key = match atom.ident() {
+            AtomIdent::Fourcc([b'a', b'A', b'R', b'T']) => Some("ALBUMARTIST"),
             AtomIdent::Fourcc([0xa9, b'A', b'R', b'T']) => Some("ARTIST"),
             AtomIdent::Freeform { mean, name }
                 if mean.as_ref() == "com.apple.iTunes" && name.as_ref() == "ARTISTS" =>
@@ -370,7 +546,23 @@ pub(crate) fn raw_ilst(tag: &Ilst) -> RawTags {
             }
             AtomIdent::Freeform { mean, name } => (format!("----:{mean}:{name}"), name.to_string()),
         };
-        if ItemKey::from_key(TagType::Mp4Ilst, &lookup).is_some() {
+        let mapped = ItemKey::from_key(TagType::Mp4Ilst, &lookup);
+        let movement = match mapped {
+            Some(ItemKey::MovementNumber) => Some(&mut raw.mp4_movement_no),
+            Some(ItemKey::MovementTotal) => Some(&mut raw.mp4_movement_total),
+            _ => None,
+        };
+        if let Some(slot) = movement {
+            fill(
+                slot,
+                atom.data().find_map(|data| match data {
+                    AtomData::SignedInteger(n) => u32::try_from(*n).ok().filter(|n| *n > 0),
+                    AtomData::UnsignedInteger(n) => Some(*n).filter(|n| *n > 0),
+                    _ => None,
+                }),
+            );
+        }
+        if mapped.is_some() {
             continue;
         }
         for data in atom.data() {
@@ -417,18 +609,7 @@ fn all_tags(
             if part.is_empty() {
                 continue;
             }
-            let mut text = part.to_owned();
-            if latin1
-                && let Some(encoding) = encoding
-                && is_latin1_mojibake_candidate(&text)
-            {
-                let bytes: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
-                if let Some(decoded) =
-                    encoding.decode_without_bom_handling_and_without_replacement(&bytes)
-                {
-                    text = decoded.into_owned();
-                }
-            }
+            let mut text = decode_tag_text(part, latin1, encoding);
             if text.len() > limit {
                 let mut end = limit;
                 while !text.is_char_boundary(end) {
@@ -446,6 +627,9 @@ fn all_tags(
                 continue;
             };
             let name = key_name(item.key());
+            if raw.musicbrainz.iter().any(|(key, _)| *key == name) {
+                continue;
+            }
             if seen_keys.contains(&name) {
                 continue;
             }
@@ -470,6 +654,9 @@ fn all_tags(
         if !seen_keys.contains(key) {
             push(&mut out, key, value, *latin1);
         }
+    }
+    for (key, value) in &raw.musicbrainz {
+        push(&mut out, key, value, false);
     }
     out
 }
@@ -526,11 +713,43 @@ fn meta_from(
         meta.has_embedded_art |= !tag.pictures().is_empty();
     }
 
+    // The unified list already applies format precedence and repairs Latin-1 text.
+    let tagged_value = |key| {
+        let key = key_name(key);
+        meta.tags
+            .iter()
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, value)| clean(value))
+    };
+    meta.title_sort = tagged_value(ItemKey::TrackTitleSortOrder);
+    meta.artist_sort = tagged_value(ItemKey::TrackArtistSortOrder);
+    meta.album_sort = tagged_value(ItemKey::AlbumTitleSortOrder);
+    meta.album_artist_sort = tagged_value(ItemKey::AlbumArtistSortOrder);
+    meta.composer = tagged_value(ItemKey::Composer);
+    meta.work = tagged_value(ItemKey::Work);
+    meta.movement = tagged_value(ItemKey::Movement);
+    meta.movement_no = tagged_value(ItemKey::MovementNumber)
+        .and_then(|s| positive_number(&s))
+        .or(raw.mp4_movement_no);
+    meta.movement_total = tagged_value(ItemKey::MovementTotal)
+        .and_then(|s| positive_number(&s))
+        .or(raw.mp4_movement_total);
+    meta.show_movement = raw.show_movement;
+    meta.id3_work = raw.id3_work.as_ref().and_then(|(text, latin1)| {
+        clean(&decode_tag_text(
+            text,
+            *latin1,
+            meta.tag_encoding.or(forced),
+        ))
+    });
+
     meta.artists = Some(raw.artists(
         &meta.tags,
         meta.tag_encoding.or(forced),
         meta.artist.as_deref(),
     ));
+
+    meta.artist_mbids = raw.artist_mbids(&meta, meta.tag_encoding.or(forced));
 
     let props = tagged.properties();
     let duration = props.duration();
@@ -641,6 +860,24 @@ fn fill<T>(slot: &mut Option<T>, value: Option<T>) {
     }
 }
 
+fn positive_number(text: &str) -> Option<u32> {
+    text.trim().parse().ok().filter(|&value| value > 0)
+}
+
+fn decode_tag_text(text: &str, latin1: bool, encoding: Option<&'static Encoding>) -> String {
+    if latin1
+        && let Some(encoding) = encoding
+        && is_latin1_mojibake_candidate(text)
+    {
+        let bytes: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
+        if let Some(decoded) = encoding.decode_without_bom_handling_and_without_replacement(&bytes)
+        {
+            return decoded.into_owned();
+        }
+    }
+    text.to_owned()
+}
+
 /// Trims, drops NULs and turns empty strings into `None`.
 fn clean(text: &str) -> Option<String> {
     let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -703,6 +940,262 @@ mod tests {
     use lofty::tag::{ItemValue, TagItem};
 
     #[test]
+    fn artist_mbids_follow_raw_order_and_never_fill_missing_slots() {
+        use lofty::id3::v2::{ExtendedTextFrame, FrameId, TextInformationFrame};
+        use lofty::mp4::Atom;
+
+        const FIRST: &str = "01234567-89ab-4cde-8123-456789abcdef";
+        const SECOND: &str = "02468ace-1357-4bdf-8123-456789abcdef";
+        let evidence = |raw: &RawTags| {
+            let meta = TrackMeta {
+                artists: Some(raw.artists(&[], None, None)),
+                album_artist: Some("Album Artist".into()),
+                ..TrackMeta::default()
+            };
+            raw.artist_mbids(&meta, None)
+        };
+        let artists = |raw: &RawTags| {
+            evidence(raw)
+                .into_iter()
+                .map(|m| (m.role, m.ordinal, m.artist_key, m.mbid))
+                .collect::<Vec<_>>()
+        };
+        let alice = crate::person::person_key("alice");
+        let bob = crate::person::person_key("bob");
+        let album = crate::person::person_key("album artist");
+        let expected = vec![
+            ("track", 0, alice.clone(), FIRST.into()),
+            ("track", 1, bob.clone(), SECOND.into()),
+            ("album", 0, album, SECOND.into()),
+        ];
+
+        let mut vorbis = VorbisComments::new();
+        for (k, v) in [
+            ("ARTISTS", "Alice"),
+            ("ARTISTS", "Bob"),
+            ("ARTIST", "Alice & Bob"),
+            ("MUSICBRAINZ_ARTISTID", FIRST),
+            ("MUSICBRAINZ_ARTISTID", SECOND),
+            ("ALBUMARTIST", "Album Artist"),
+            ("MUSICBRAINZ_ALBUMARTISTID", SECOND),
+        ] {
+            vorbis.push(k.into(), v.into());
+        }
+        assert_eq!(artists(&raw_vorbis(&vorbis)), expected);
+
+        let mut id3 = Id3v2Tag::new();
+        id3.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::new("TPE2").unwrap(),
+            TextEncoding::UTF8,
+            "Album Artist",
+        )));
+        for (k, v) in [
+            ("ARTISTS", "Alice\0Bob".into()),
+            ("MusicBrainz Artist Id", format!("{FIRST}\0{SECOND}")),
+            ("MusicBrainz Album Artist Id", SECOND.into()),
+        ] {
+            id3.insert(Frame::UserText(ExtendedTextFrame::new(
+                TextEncoding::UTF8,
+                k,
+                v,
+            )));
+        }
+        assert_eq!(artists(&raw_id3v2(Some(&id3))), expected);
+
+        let mut ilst = Ilst::new();
+        ilst.insert(Atom::new(
+            AtomIdent::Fourcc(*b"aART"),
+            AtomData::UTF8("Album Artist".into()),
+        ));
+        for (key, values) in [
+            ("ARTISTS", vec!["Alice", "Bob"]),
+            ("MusicBrainz Artist Id", vec![FIRST, SECOND]),
+            ("MusicBrainz Album Artist Id", vec![SECOND]),
+        ] {
+            let mut values = values.into_iter();
+            let ident = AtomIdent::Freeform {
+                mean: "com.apple.iTunes".into(),
+                name: key.into(),
+            };
+            let mut atom = Atom::new(ident, AtomData::UTF8(values.next().unwrap().into()));
+            for value in values {
+                atom.push_data(AtomData::UTF8(value.into()));
+            }
+            ilst.insert(atom);
+        }
+        ilst.insert(Atom::new(
+            AtomIdent::Freeform {
+                mean: "other.namespace".into(),
+                name: "MusicBrainz Artist Id".into(),
+            },
+            AtomData::UTF8(SECOND.into()),
+        ));
+        assert_eq!(artists(&raw_ilst(&ilst)), expected);
+
+        for names in [vec!["Alice & Bob"], vec!["Alice", "", "Bob"], vec!["Alice"]] {
+            let mut raw = RawTags::default();
+            for name in names {
+                raw.push_person("ARTISTS", name, false, false);
+            }
+            raw.push_mbid(ARTIST_ID, FIRST, |_| false);
+            raw.push_mbid(ARTIST_ID, SECOND, |_| false);
+            assert!(evidence(&raw).is_empty());
+        }
+        let mut raw = RawTags::default();
+        for name in ["Alice", "Alice"] {
+            raw.push_person("ARTISTS", name, false, false);
+        }
+        raw.push_mbid(ARTIST_ID, FIRST, |_| false);
+        raw.push_mbid(ARTIST_ID, SECOND, |_| false);
+        assert_eq!(evidence(&raw).len(), 2);
+    }
+
+    #[test]
+    fn picard_recording_and_release_track_tags_remain_distinct() {
+        use lofty::id3::v2::{ExtendedTextFrame, UniqueFileIdentifierFrame};
+        use lofty::mp4::Atom;
+        let recording = "bcaacdf3-9a9f-45db-a74a-77c1fcf41378";
+        let track = "c3993a3b-7ca1-4124-8760-d8b4e3726210";
+        let mut id3 = Id3v2Tag::new();
+        id3.insert(Frame::UniqueFileIdentifier(UniqueFileIdentifierFrame::new(
+            "http://musicbrainz.org",
+            recording.as_bytes(),
+        )));
+        id3.insert(Frame::UniqueFileIdentifier(UniqueFileIdentifierFrame::new(
+            "unrelated",
+            track.as_bytes(),
+        )));
+        id3.insert(Frame::UserText(ExtendedTextFrame::new(
+            TextEncoding::UTF8,
+            "MusicBrainz Release Track Id",
+            track,
+        )));
+        let raw = raw_id3v2(Some(&id3));
+        let mp3 = all_tags(&[&id3.into()], &raw, None, MAX_TAG_VALUE);
+        let mut ilst = Ilst::new();
+        for (name, value) in [
+            ("MusicBrainz Track Id", recording),
+            ("MusicBrainz Release Track Id", track),
+        ] {
+            ilst.insert(Atom::new(
+                AtomIdent::Freeform {
+                    mean: "com.apple.iTunes".into(),
+                    name: name.into(),
+                },
+                AtomData::UTF8(value.into()),
+            ));
+        }
+        let raw = raw_ilst(&ilst);
+        let mp4 = all_tags(&[&ilst.into()], &raw, None, MAX_TAG_VALUE);
+        for tags in [mp3, mp4] {
+            assert!(
+                tags.contains(&("MUSICBRAINZ_TRACKID".into(), recording.into())),
+                "{tags:?}"
+            );
+            assert!(tags.contains(&("MUSICBRAINZ_RELEASETRACKID".into(), track.into())));
+            assert!(!tags.contains(&("MUSICBRAINZ_TRACKID".into(), track.into())));
+        }
+    }
+
+    #[test]
+    fn reads_sort_and_classical_tags_in_vorbis_id3_and_mp4() {
+        use lofty::id3::v2::{FrameId, TextInformationFrame};
+        use lofty::mp4::Atom;
+
+        let mut vorbis = VorbisComments::new();
+        for (key, value) in [
+            ("TITLESORT", "Title Sort"),
+            ("ARTISTSORT", "Artist Sort"),
+            ("ALBUMSORT", "Album Sort"),
+            ("ALBUMARTISTSORT", "Album Artist Sort"),
+            ("COMPOSER", "Composer"),
+            ("WORK", "Work"),
+            ("MOVEMENTNAME", "Movement"),
+            ("MOVEMENT", "2"),
+            ("MOVEMENTTOTAL", "3"),
+            ("SHOWMOVEMENT", "YES"),
+        ] {
+            vorbis.insert(key.to_owned(), value.to_owned());
+        }
+        let raw = raw_vorbis(&vorbis);
+        let tagged = TaggedFile::new(FileType::Flac, Default::default(), vec![vorbis.into()]);
+        let flac = meta_from(&tagged, None, &raw, None);
+
+        let mut id3 = Id3v2Tag::new();
+        for (key, value) in [
+            ("TSOT", "Title Sort"),
+            ("TSOP", "Artist Sort"),
+            ("TSOA", "Album Sort"),
+            ("TSO2", "Album Artist Sort"),
+            ("TCOM", "Composer"),
+            ("TIT1", "Work"),
+            ("MVNM", "Movement"),
+            ("MVIN", "2/3"),
+        ] {
+            id3.insert(Frame::Text(TextInformationFrame::new(
+                FrameId::Valid(key.into()),
+                TextEncoding::UTF8,
+                value,
+            )));
+        }
+        id3.insert(Frame::UserText(lofty::id3::v2::ExtendedTextFrame::new(
+            TextEncoding::UTF8,
+            "SHOWMOVEMENT",
+            "1",
+        )));
+        let raw = raw_id3v2(Some(&id3));
+        let tagged = TaggedFile::new(FileType::Mpeg, Default::default(), vec![id3.into()]);
+        let mp3 = meta_from(&tagged, None, &raw, None);
+
+        let mut mp4 = Ilst::new();
+        for (key, value) in [
+            (*b"sonm", "Title Sort"),
+            (*b"soar", "Artist Sort"),
+            (*b"soal", "Album Sort"),
+            (*b"soaa", "Album Artist Sort"),
+            ([0xa9, b'w', b'r', b't'], "Composer"),
+            ([0xa9, b'w', b'r', b'k'], "Work"),
+            ([0xa9, b'm', b'v', b'n'], "Movement"),
+        ] {
+            mp4.insert(Atom::new(
+                AtomIdent::Fourcc(key),
+                AtomData::UTF8(value.into()),
+            ));
+        }
+        mp4.insert(Atom::new(
+            AtomIdent::Fourcc([0xa9, b'm', b'v', b'i']),
+            AtomData::SignedInteger(2),
+        ));
+        mp4.insert(Atom::new(
+            AtomIdent::Fourcc([0xa9, b'm', b'v', b'c']),
+            AtomData::UnsignedInteger(3),
+        ));
+        mp4.insert(Atom::new(AtomIdent::Fourcc(*b"shwm"), AtomData::Bool(true)));
+        let raw = raw_ilst(&mp4);
+        let tagged = TaggedFile::new(FileType::Mp4, Default::default(), vec![mp4.into()]);
+        let m4a = meta_from(&tagged, None, &raw, None);
+
+        assert_eq!(mp3.id3_work.as_deref(), Some("Work"));
+        assert_eq!(mp3.work, None);
+        assert!(!mp3.show_movement);
+        for meta in [&flac, &m4a] {
+            assert_eq!(meta.work.as_deref(), Some("Work"));
+            assert!(meta.show_movement);
+            assert_eq!(meta.id3_work, None);
+        }
+        for meta in [&flac, &mp3, &m4a] {
+            assert_eq!(meta.title_sort.as_deref(), Some("Title Sort"));
+            assert_eq!(meta.artist_sort.as_deref(), Some("Artist Sort"));
+            assert_eq!(meta.album_sort.as_deref(), Some("Album Sort"));
+            assert_eq!(meta.album_artist_sort.as_deref(), Some("Album Artist Sort"));
+            assert_eq!(meta.composer.as_deref(), Some("Composer"));
+            assert_eq!(meta.movement.as_deref(), Some("Movement"));
+            assert_eq!(meta.movement_no, Some(2));
+            assert_eq!(meta.movement_total, Some(3));
+        }
+    }
+
+    #[test]
     fn year_parsing() {
         assert_eq!(leading_year("2003-07-31"), Some(2003));
         assert_eq!(leading_year("(c) 1999 Foo"), Some(1999));
@@ -753,6 +1246,7 @@ mod tests {
             latin1_frames: MASK_FRAMES.iter().map(|f| f.to_string()).collect(),
             unmapped: Vec::new(),
             text_encodings: HashMap::new(),
+            ..Default::default()
         }
     }
 

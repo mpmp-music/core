@@ -22,6 +22,7 @@ pub enum LyricsSource {
     File,
     /// The track's own tags (`©lyr`, `LYRICS`, `USLT`).
     Embedded,
+    Provider,
     /// Decode-only fallback for a value this build does not know; never send it.
     #[serde(other)]
     Unknown,
@@ -49,6 +50,9 @@ pub struct LyricsLine {
     /// Milliseconds from the start of the audio file (also for CUE), with the text's `[offset:]` applied
     /// (never below 0); `null` when `format` is `plain`.
     pub start_ms: Option<u64>,
+    /// Explicit closing timestamp, in the same time base as start_ms. Omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
     /// The line without timestamps; for a line with `words`, the words put together.
     pub text: String,
     /// Timing of each word (or syllable) of the line; left out when the line has none.

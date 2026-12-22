@@ -70,7 +70,7 @@ fn next_announces_selection_for_every_origin_without_a_false_start() {
                 if snapshot.state == PlayState::Paused
                 && snapshot.current.as_ref().unwrap().entry == entries[1])));
         assert!(events.iter().any(
-            |e| matches!(e.event, Event::QueueChanged { queue } if queue.current_index == Some(1))
+            |e| matches!(&e.event, Event::QueueChanged { queue } if queue.current_index == Some(1))
         ));
         assert!(events.iter().any(|e| matches!(
             e.event,

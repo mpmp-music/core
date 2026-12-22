@@ -103,6 +103,36 @@ fn committed_directory_undo_errors_require_remove_root_recovery_not_undo_retry()
 fn cover_jobs_publish_authority_events_revisions_and_reuse_undo_grants() {
     let f = fixture();
     let core = &f.core;
+    let playlist = ok(run(
+        core,
+        Command::CreatePlaylist {
+            name: "Cover edit".into(),
+            kind: PlaylistKind::Manual,
+        },
+        Origin::Ui,
+    ))
+    .playlist
+    .unwrap()
+    .playlist;
+    ok(run(
+        core,
+        Command::AddToPlaylist {
+            playlist,
+            tracks: f.all(),
+            index: None,
+            expected_revision: None,
+        },
+        Origin::Ui,
+    ));
+    let playlist_covers = || match core.query(Query::Playlists {
+        deleted: false,
+        offset: 0,
+        limit: 10,
+    }) {
+        QueryResult::Playlists { playlists, .. } => playlists[0].cover_tracks.clone(),
+        result => panic!("unexpected playlist result: {result:?}"),
+    };
+    assert!(playlist_covers().is_empty());
     let Command::EditCover { tracks, change } = cover_set(f.all()) else {
         unreachable!()
     };
@@ -137,6 +167,10 @@ fn cover_jobs_publish_authority_events_revisions_and_reuse_undo_grants() {
             .iter()
             .any(|e| matches!(&e.event,Event::CoversChanged{tracks} if tracks.len()==3))
     );
+    assert!(events.iter().any(|e| matches!(&e.event,
+        Event::PlaylistsChanged { playlists } if playlists.is_empty()
+    )));
+    assert_eq!(playlist_covers(), [f.all()[0]]);
     assert!(f.action(action.unwrap()).details.is_some());
     let grant = ok(run(
         core,
@@ -163,6 +197,7 @@ fn cover_jobs_publish_authority_events_revisions_and_reuse_undo_grants() {
     ));
     let (_, undo, _, failed) = cover_report(&f.job_events(receipt.job.unwrap()));
     assert!(failed.is_empty());
+    assert!(playlist_covers().is_empty());
     assert_eq!(f.action(undo.unwrap()).grant, Some(grant));
 }
 

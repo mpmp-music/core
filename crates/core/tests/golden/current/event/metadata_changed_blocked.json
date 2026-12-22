@@ -1,0 +1,15 @@
+{
+  "seq": 93,
+  "origin": null,
+  "event": {
+    "type": "metadata_changed",
+    "target": {
+      "type": "lyrics",
+      "track": 42
+    },
+    "revision": "r7",
+    "state": "blocked",
+    "job": null,
+    "stage": null
+  }
+}

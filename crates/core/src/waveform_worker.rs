@@ -20,7 +20,7 @@ use mpmp_media_io::SourceResolver;
 use crate::actor::Msg;
 use crate::catalog::Catalog;
 use crate::contract::{TrackId, Waveform, WaveformChannel};
-use crate::loudness_scan::Analysis;
+use crate::loudness_scan::{Analysis, AnalysisBytes};
 
 enum Job {
     /// The tracks being heard (or shown as current) and coming next, in that order; they
@@ -64,7 +64,7 @@ impl WaveformWorker {
         catalog: Arc<dyn Catalog>,
         actor: Sender<Msg>,
         analysis: Arc<Analysis>,
-        automatic_loudness: bool,
+        automatic_loudness: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
         let (tx, rx) = crossbeam_channel::unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -118,7 +118,7 @@ struct Worker {
     catalog: Arc<dyn Catalog>,
     actor: Sender<Msg>,
     analysis: Arc<Analysis>,
-    automatic_loudness: bool,
+    automatic_loudness: Arc<AtomicBool>,
     /// The current and next tracks still to look at.
     urgent: VecDeque<TrackId>,
     /// Tracks queries asked for, in order; only those still in `pending` count (a track
@@ -217,8 +217,8 @@ impl Worker {
             }
             return false;
         }
-        // Otherwise one decode makes both, when its RG is missing too.
-        if self.automatic_loudness {
+        // An explicit request can make both using one decode when its RG is missing.
+        if asked && self.automatic_loudness.load(Ordering::Relaxed) {
             crate::loudness_scan::warm_automatic_track(
                 Arc::clone(&self.resolver),
                 Arc::clone(&self.catalog),
@@ -280,16 +280,24 @@ impl Worker {
         let computed = mpmp_media_io::open_uri(self.resolver.as_ref(), &uri)
             .map_err(EngineError::from)
             .and_then(|source| {
-                mpmp_engine::compute_waveform(
-                    source,
+                let audio = AnalysisBytes::new(source, version.size);
+                let result = mpmp_engine::compute_waveform(
+                    audio.clone(),
                     uri.extension().as_deref(),
                     range,
                     &self.cancel,
-                )
+                );
+                // A demuxer may report ordinary EOF on a provider short read.
+                // Leave this version uncached and allow a later request to retry.
+                if audio.interrupted() {
+                    Ok(None)
+                } else {
+                    result
+                }
             });
         let waveform = match computed {
             Ok(Some(waveform)) => waveform,
-            // Cancelled: core is stopping.
+            // Cancelled or interrupted by the provider.
             Ok(None) => return false,
             Err(err) => {
                 tracing::debug!(track = track.0, %uri, "cannot compute the waveform: {err}");

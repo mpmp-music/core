@@ -1,0 +1,13 @@
+{
+  "type": "library.sections",
+  "sections": [
+    {
+      "key": "#",
+      "offset": 0
+    },
+    {
+      "key": "K",
+      "offset": 2
+    }
+  ]
+}

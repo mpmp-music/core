@@ -21,19 +21,36 @@ impl Actor {
             Some(file) => file.load(),
             None => SavedState::default(),
         };
+        self.install_state(saved, now, true);
+    }
+
+    pub(super) fn install_state(&mut self, saved: SavedState, now: u64, startup: bool) {
+        self.playback.resume_at = None;
         // Ids and revisions never go back (contract guarantee 6).
         self.playback.queue = Queue::with_seeds(
             saved.next_entry_id.max(now),
             saved.queue_revision.saturating_add(1).max(now),
         );
         let audio = sanitize_audio(saved.audio);
-        self.restore_output(audio.output);
+        if startup {
+            self.restore_output(audio.output);
+        }
         self.audio.volume = audio.volume;
         self.audio.muted = audio.muted;
         self.audio.replay_gain = audio
             .replay_gain
             .map(SavedReplayGain::to_contract)
             .unwrap_or_default();
+        if let Some(policy) = audio.loudness_policy
+            && policy != crate::contract::LoudnessPolicy::Unknown
+        {
+            self.audio.loudness_policy = policy;
+            self.audio.loudness_policy_selected = true;
+            let _ = self
+                .workers
+                .loudness
+                .control(crate::loudness_scheduler::Control::Policy(policy));
+        }
         let queue = saved.queue;
         self.playback.queue.set_shuffle(queue.shuffle);
         self.playback.queue.set_repeat(
@@ -61,6 +78,13 @@ impl Actor {
         if self.persistence.state_file.is_none() {
             return;
         }
+        let state = self.capture_state();
+        if let Err(err) = self.persistence.state_file.as_mut().unwrap().submit(state) {
+            tracing::warn!("saving playback state: {err}");
+        }
+    }
+
+    pub(super) fn capture_state(&self) -> SavedState {
         // Keep identity and position from one sample, even when the engine is ahead
         // of the actor's queue cursor at a gapless boundary. Removed entries have no
         // saved current position; never attach their offset to another entry.
@@ -74,7 +98,7 @@ impl Actor {
         let (current_index, position_ms) = saved_position
             .map(|(index, ms)| (Some(u32::try_from(index).unwrap_or(u32::MAX)), ms))
             .unwrap_or((None, 0));
-        let state = SavedState {
+        SavedState {
             queue: SavedQueue {
                 entries: self
                     .playback
@@ -97,6 +121,10 @@ impl Actor {
                 repeat: Some(SavedRepeat::from_contract(self.playback.queue.repeat())),
             },
             audio: SavedAudio {
+                loudness_policy: self
+                    .audio
+                    .loudness_policy_selected
+                    .then_some(self.audio.loudness_policy),
                 volume: self.audio.volume,
                 muted: self.audio.muted,
                 replay_gain: Some(SavedReplayGain::from_contract(&self.audio.replay_gain)),
@@ -107,9 +135,6 @@ impl Actor {
             },
             next_entry_id: self.playback.queue.next_entry_id(),
             queue_revision: self.playback.queue.revision().0,
-        };
-        if let Err(err) = self.persistence.state_file.as_mut().unwrap().submit(state) {
-            tracing::warn!("saving playback state: {err}");
         }
     }
 }

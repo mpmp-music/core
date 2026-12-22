@@ -12,7 +12,7 @@ Rust 1.90+，Cargo.lock 随变更审阅，构建/CI 使用 --locked；缓存完�
 
 ## 契约与持久数据
 
-核心契约由 core Rust 生成 Schema，当前 API 1.0；应用 0.1.0，SDK 当前 1.0.0，在 desktop 维护。**不得刷新 frozen golden/v1.0 或重写既有摘要**。普通测试不设置 UPDATE_SCHEMA/UPDATE_GOLDEN；确有契约变更时仅显式更新当前生成物，审查兼容性和新 minor，再新增冻结集。生成的 d.ts 不手工编辑。
+核心契约由 core Rust 生成 Schema，当前 API 1.2（开发中），工作区版本 0.2.0；桌面 SDK 在 desktop 维护。**不得刷新 frozen golden/v1.0、golden/v1.1 或重写既有摘要**。普通测试不设置 UPDATE_SCHEMA/UPDATE_GOLDEN；确有契约变更时仅显式更新当前生成物，审查兼容性和新 minor，再新增冻结集。生成的 d.ts 不手工编辑。
 
 **保护公开 schema 1 的 DDL 指纹和数据库归属标记。** 保留符合基线的开发版 v13 一次性重标流程，包括经校验的备份、在同一事务中改写两个 header 字段、持久化通知和拒绝分支。保留数据目录加锁、复制和持久发布协议。改名时保留数据库、ID、授权、歌单和动作。修改标签或封面的可恢复写入、intent 格式或故障恢复时，须补相应的回归和原生平台验收。保留平台持久化屏障及曲库显式关闭顺序。见[存储说明](design/storage.md)。
 
@@ -43,6 +43,6 @@ library 的 `src/lib.rs` 只保留 crate 文档、模块声明与重导出；错
 
 desktop 另跑 host-model、SDK check:sdk、check:types、check:template。改主题或嵌入输入后运行 npm run theme --prefix apps/desktop，再测 embedded-default 和 release-artifacts；纯 Rust --no-default-features 不代替可运行包。原生宿主分别检查 debug/release 的 ACL/IPC 与静态资源。
 
-Windows/macOS/Linux 的路径、设备、媒体会话、WebView 和恢复各在原生环境验收；交叉编译只证明编译，不把 ignored 测试当通过。socket 被沙箱 EPERM 拒绝时记录测试名并在正常权限环境复跑，不删断言或改变产品语义。Android 完整后端尚未提供，禁止从 Unix cfg 推断平台已支持。
+Windows/macOS/Linux 的路径、设备、媒体会话、WebView 和恢复各在原生环境验收；交叉编译只证明编译，不把 ignored 测试当通过。socket 被沙箱 EPERM 拒绝时记录测试名并在正常权限环境复跑，不删断言或改变产品语义。Android 的存储后端和应用在 [mpmp-music/android](https://github.com/mpmp-music/android)。这里的 Unix 分支通过，不代表改动在 Android 上可用。
 
 公开文档以英文为准，中文译本置于 `docs/zh-CN/`，两版互链。源码注释使用英文，记录技术理由，不记录评审者、轮次或内部工作分支。相关平台步骤与设计入口见根 README。

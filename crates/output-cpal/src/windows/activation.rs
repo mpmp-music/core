@@ -45,6 +45,7 @@ struct OwnedStream {
     owner: Arc<AudioOwner>,
     token: u64,
     format: StreamFormat,
+    latency: CpalLatency,
 }
 
 impl OutputStream for OwnedStream {
@@ -53,6 +54,9 @@ impl OutputStream for OwnedStream {
     }
     fn format(&self) -> StreamFormat {
         self.format
+    }
+    fn latency(&self) -> Option<StreamLatency> {
+        self.latency.get()
     }
 }
 
@@ -268,23 +272,27 @@ impl CpalBackend {
                          operation = "open",
                          "opening audio on owner thread");
 
-                        let stream = build_stream(&device, format, renderer, events)?;
+                        let (stream, latency) = build_stream(&device, format, renderer, events)?;
                         active.check()?;
                         state.next += 1;
                         let token = state.next;
                         state.streams.insert(token, stream);
-                        Ok(CandidateToken {
-                            owner: candidate_owner,
-                            token: Some(token),
-                        })
+                        Ok((
+                            CandidateToken {
+                                owner: candidate_owner,
+                                token: Some(token),
+                            },
+                            latency,
+                        ))
                     })
-                    .map(|mut candidate| {
+                    .map(|(mut candidate, latency)| {
                         let token = candidate.token.take().unwrap();
                         Box::new(OwnedStream {
                             identity,
                             owner: owner.clone(),
                             token,
                             format,
+                            latency,
                         }) as Box<dyn OutputStream>
                     })
             } else {

@@ -1,6 +1,8 @@
 //! BS.1770 / EBU R128 measurements of native decoded samples, before any DSP.
 use crate::EngineError;
-use ebur128::{Channel, EbuR128, Mode};
+mod meter;
+
+pub use meter::{Channel, Meter, MeterState};
 
 /// ReplayGain 2.0 reference loudness, in LUFS (not the broadcast -23 LUFS target).
 pub const REPLAYGAIN_REFERENCE_LUFS: f64 = -18.0;
@@ -8,6 +10,8 @@ pub const REPLAYGAIN_REFERENCE_LUFS: f64 = -18.0;
 /// A measurement; the bounded histogram is retained for proper album gating.
 #[derive(Debug)]
 pub struct Loudness {
+    /// Some source PCM was skipped, repaired or remixed during analysis.
+    pub analysis_incomplete: bool,
     pub integrated_lufs: Option<f64>,
     pub sample_peak: f64,
     statistics: Box<[u64; 1000]>,
@@ -49,6 +53,7 @@ impl Loudness {
                 .checked_add(count)
                 .ok_or_else(|| EngineError::Decode("loudness block count overflow".into()))?;
         }
+        self.analysis_incomplete |= other.analysis_incomplete;
         self.sample_peak = self.sample_peak.max(other.sample_peak);
         self.integrated_lufs = integrated(&self.statistics);
         Ok(())
@@ -79,6 +84,7 @@ impl Loudness {
             return None;
         }
         Some(Self {
+            analysis_incomplete: false,
             integrated_lufs: integrated(&statistics),
             sample_peak,
             statistics,
@@ -111,79 +117,17 @@ fn integrated(counts: &[u64; 1000]) -> Option<f64> {
         .fold((0u64, 0.0), |(n, sum), (&c, &e)| {
             (n + c, sum + c as f64 * e)
         });
-    (count > 0).then(|| ebur128::energy_to_loudness(sum / count as f64))
+    (count > 0).then(|| energy_to_loudness(sum / count as f64))
 }
 
-pub(crate) struct Meter {
-    meter: EbuR128,
-    peak: f64,
-    statistics: Box<[u64; 1000]>,
-    step_samples: usize,
-    until_step: usize,
-    steps: u64,
-}
-
-impl Meter {
-    pub fn new(rate: u32, channels: &[Channel]) -> Result<Self, EngineError> {
-        let mut meter =
-            EbuR128::new(channels.len() as u32, rate, Mode::I | Mode::HISTOGRAM).map_err(error)?;
-        meter.set_channel_map(channels).map_err(error)?;
-        let step_samples = ((rate as usize + 5) / 10) * channels.len();
-        Ok(Self {
-            meter,
-            peak: 0.0,
-            statistics: Box::new([0; 1000]),
-            step_samples,
-            until_step: step_samples,
-            steps: 0,
-        })
-    }
-    pub fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
-        for &sample in samples {
-            if !sample.is_finite() {
-                return Err(EngineError::Decode(
-                    "non-finite PCM in loudness scan".into(),
-                ));
-            }
-            self.peak = self.peak.max(f64::from(sample).abs());
-        }
-        let mut samples = samples;
-        while !samples.is_empty() {
-            let take = self.until_step.min(samples.len());
-            self.meter.add_frames_f32(&samples[..take]).map_err(error)?;
-            self.until_step -= take;
-            samples = &samples[take..];
-            if self.until_step == 0 {
-                self.steps += 1;
-                self.until_step = self.step_samples;
-                if self.steps >= 4 {
-                    let lufs = self.meter.loudness_momentary().map_err(error)?;
-                    if lufs.is_finite() && lufs >= -70.0 {
-                        let bin = (((lufs + 70.0) * 10.0).floor() as usize).min(999);
-                        self.statistics[bin] += 1;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-    pub fn finish(self) -> Result<Loudness, EngineError> {
-        let lufs = self.meter.loudness_global().map_err(error)?;
-        Ok(Loudness {
-            integrated_lufs: lufs.is_finite().then_some(lufs),
-            sample_peak: self.peak,
-            statistics: self.statistics,
-        })
-    }
-}
-
-fn error(error: ebur128::Error) -> EngineError {
-    EngineError::Decode(format!("loudness measurement: {error}"))
+fn energy_to_loudness(energy: f64) -> f64 {
+    10.0 * energy.log10() - 0.691
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ebur128::{EbuR128, Mode};
     fn measure(channels: &[Channel], samples: &[f32]) -> Loudness {
         let mut meter = Meter::new(48_000, channels).unwrap();
         meter.push(samples).unwrap();
@@ -207,7 +151,9 @@ mod tests {
                     })
                     .collect();
                 let mut reference = EbuR128::new(1, rate, Mode::I | Mode::HISTOGRAM).unwrap();
-                reference.set_channel_map(&[Channel::Center]).unwrap();
+                reference
+                    .set_channel_map(&[ebur128::Channel::Center])
+                    .unwrap();
                 reference.add_frames_f32(&samples).unwrap();
                 native.push(reference);
                 let mut meter = Meter::new(rate, &[Channel::Center]).unwrap();

@@ -4,6 +4,25 @@ use crate::{db::reads, journal};
 impl Library {
     // ---- roots ---
 
+    /// Validates that this location is a root directory in the configured storage.
+    pub fn check_root_directory(&self, path: &Path) -> Result<()> {
+        if self.inner.storage.files.is_directory(path) {
+            Ok(())
+        } else {
+            Err(LibraryError::NotADirectory(path.to_owned()))
+        }
+    }
+
+    /// Checks whether a reachable location matches an already registered active root.
+    pub fn has_root_at(&self, path: &Path) -> Result<bool> {
+        let storage = self.inner.storage.files.as_ref();
+        let canonical = storage_access::canonical(storage, path)?;
+        Ok(self.roots()?.iter().any(|root| {
+            storage_access::canonical(storage, &root.path)
+                .is_ok_and(|other| storage.same_dir(&other, &canonical))
+        }))
+    }
+
     /// Adds a folder to the library; returns the existing id if it is already a root (no
     /// action), and revives a removed root with the same path (same id and track ids).
     /// Folders inside or around an active root are rejected. Call [`Library::scan`] to
@@ -12,9 +31,7 @@ impl Library {
     /// (else `location_changed`).
     pub fn add_root(&self, path: &Path, meta: ActionMeta<'_>) -> Result<Done<RootId>> {
         self.inner.check_open()?;
-        if !path.is_dir() {
-            return Err(LibraryError::NotADirectory(path.to_owned()));
-        }
+        self.check_root_directory(path)?;
         // Canonical, so that `..`, symlinks and (on Windows) letter case cannot make two
         // roots overlap unnoticed.
         let canonical = storage_access::canonical(self.inner.storage.files.as_ref(), path)?;
@@ -59,8 +76,10 @@ impl Library {
     }
     /// Mark suspension without waiting. Call before stopping playback and draining leases.
     pub fn suspend_root(&self, root: RootId) -> Result<bool> {
-        self.check_active_root(root)?;
-        Ok(self.inner.file_access.suspend(root))
+        let path = self.check_active_root(root)?;
+        let changed = self.inner.file_access.suspend(root);
+        self.inner.storage.files.invalidate_lyrics(&path);
+        Ok(changed)
     }
     /// Audit an authorized root-access request, independently of its later barrier
     /// result. Record before changing state so journal I/O errors fail closed.
@@ -111,25 +130,83 @@ impl Library {
         self.inner.check_open()?;
         match uri.to_file_path() {
             Some(path) => self.path_leases(&path),
-            None => Ok(Vec::new()),
+            None => self
+                .inner
+                .pool
+                .read(reads::root_paths)?
+                .into_iter()
+                .filter(|(_, path)| self.inner.storage.files.owns_media_uri(path, uri.as_str()))
+                .map(|(root, _)| {
+                    self.inner
+                        .file_access
+                        .acquire(root)
+                        .ok_or(LibraryError::RootReleased(root))
+                })
+                .collect(),
         }
     }
     /// Re-enable file access. Does not start playback or a scan itself.
     pub fn resume_root(&self, root: RootId) -> Result<bool> {
-        self.check_active_root(root)?;
+        let path = self.check_active_root(root)?;
+        self.inner.storage.files.invalidate_lyrics(&path);
         Ok(self.inner.file_access.resume(root))
     }
     pub fn root_released(&self, root: RootId) -> bool {
         self.inner.file_access.released(root)
     }
-    fn check_active_root(&self, root: RootId) -> Result<()> {
-        if self.inner.pool.read(|c| reads::root_removed(c, root))? != Some(false) {
-            return Err(LibraryError::not_found(
-                NotFound::Root,
-                format!("library root {root}"),
-            ));
+
+    /// Restore the session's provider barriers before starting any workers.
+    pub fn initialize_root_grants(&self) -> Result<()> {
+        if let Some(grants) = self.inner.storage.files.granted_roots() {
+            for root in self.roots()? {
+                if !grants.contains(&root.path) {
+                    self.inner.file_access.await_grant(root.id);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Whether there are provisional barriers owned by the grant checker.
+    pub fn pending_root_grants(&self) -> bool {
+        self.inner.file_access.pending_grants()
+    }
+
+    /// One host snapshot covers all waiting roots. Only newly confirmed
+    /// roots need a rescan. Explicit releases still require resume_root.
+    pub fn retry_root_grants(&self) -> Result<Vec<RootId>> {
+        let Some(grants) = self.inner.storage.files.granted_roots() else {
+            return Ok(vec![]);
+        };
+        Ok(self
+            .roots()?
+            .into_iter()
+            .filter(|root| {
+                grants.contains(&root.path) && self.inner.file_access.confirm_grant(root.id)
+            })
+            .map(|root| root.id)
+            .collect())
+    }
+
+    /// Records a provider root whose grant was revoked. The host must first release
+    /// the root and drain all access. Rows, user metadata and references are retained.
+    pub fn mark_root_unavailable(&self, root: RootId) -> Result<u64> {
+        self.inner.mark_root_unavailable(root)
+    }
+    fn check_active_root(&self, root: RootId) -> Result<PathBuf> {
+        use rusqlite::OptionalExtension;
+        self.inner.pool.read(|c| {
+            let path: Option<String> = c
+                .query_row(
+                    "SELECT path FROM roots WHERE id=?1 AND removed=0",
+                    [root.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            path.map(PathBuf::from).ok_or_else(|| {
+                LibraryError::not_found(NotFound::Root, format!("library root {root}"))
+            })
+        })
     }
     /// Hold across a complete physical file read, including opening and decoding.
     pub fn file_lease(&self, track: TrackId) -> Result<crate::FileLease> {
@@ -234,5 +311,59 @@ impl Library {
     /// and counts the request. Fails only if the scan thread cannot be started.
     pub fn scan(&self, progress: impl Fn(ScanProgress) + Send + 'static) -> Result<ScanStart> {
         scan::start(self.inner.clone(), progress)
+    }
+
+    /// Requests cancellation of the active scan, including coalesced passes.
+    /// Returns whether a live scan received a new cancellation request.
+    pub fn cancel_scan(&self) -> bool {
+        self.inner
+            .scan_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel()
+    }
+}
+
+impl Inner {
+    pub(crate) fn mark_root_unavailable(&self, root: RootId) -> Result<u64> {
+        self.writer.run_data(move |conn| {
+            let tx = conn.transaction()?;
+            // Grant loss hides the rows but does not cancel user work. The
+            // normal removal trigger still runs, so snapshot just this root's
+            // work and put it back before the transaction becomes visible.
+            tx.execute(
+                "CREATE TEMP TABLE suspended_queue AS SELECT q.* FROM loudness_queue q
+                 JOIN tracks t ON t.id=q.track_id WHERE t.root_id=?1 AND t.available=1",
+                [root.0],
+            )?;
+            // Deleting a queue row cascades to its retry budgets. Preserve
+            // every version, including ones hidden by the current stamp.
+            tx.execute_batch(
+                "CREATE TEMP TABLE suspended_retry AS SELECT b.* FROM loudness_queue_retry b
+                 JOIN suspended_queue q ON q.track_id=b.track_id;",
+            )?;
+            tx.execute(
+                "CREATE TEMP TABLE suspended_partial AS SELECT p.* FROM track_loudness_partial p
+                 JOIN tracks t ON t.id=p.track_id WHERE t.root_id=?1 AND t.available=1",
+                [root.0],
+            )?;
+            let count = tx.execute(
+                "UPDATE tracks SET available = 0 WHERE root_id = ?1 AND available = 1",
+                [root.0],
+            )?;
+            tx.execute_batch(
+                "INSERT INTO loudness_queue SELECT * FROM suspended_queue;
+                 INSERT INTO loudness_queue_retry SELECT * FROM suspended_retry;
+                 INSERT INTO track_loudness_partial SELECT * FROM suspended_partial;
+                 DROP TABLE suspended_retry;
+                 DROP TABLE suspended_queue;
+                 DROP TABLE suspended_partial;",
+            )?;
+            if count != 0 {
+                crate::db::schema::refresh_aggregates(&tx)?;
+            }
+            tx.commit()?;
+            Ok(count as u64)
+        })
     }
 }

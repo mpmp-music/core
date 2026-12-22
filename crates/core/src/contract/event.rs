@@ -15,6 +15,14 @@ pub struct EventEnvelope {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Event {
+    MetadataChanged {
+        target: MetadataTarget,
+        revision: String,
+        state: MetadataState,
+        job: Option<JobId>,
+        stage: Option<MetadataStage>,
+    },
+    MetadataSettingsChanged,
     /// Trusted UI-only recovery result. Never deliver candidate locations to themes, Agent or Remote.
     CoverRecoveryResolved {
         /// Track whose recovery was resolved.
@@ -39,7 +47,9 @@ pub enum Event {
     },
     /// Play state, current entry, shuffle, repeat or audio settings changed; carries the
     /// new snapshot (whose `seq` is this event's).
-    StateChanged { snapshot: Box<Snapshot> },
+    StateChanged {
+        snapshot: Box<Snapshot>,
+    },
     /// The entry is being heard (not merely decoded).
     TrackStarted {
         entry: EntryId,
@@ -49,9 +59,13 @@ pub enum Event {
     },
     /// Where playback is: at once on every jump, periodically while playing (guarantee
     /// 10).
-    Position { position: PositionInfo },
+    Position {
+        position: PositionInfo,
+    },
     /// The snapshot's queue summary changed (guarantee 11).
-    QueueChanged { queue: QueueSummary },
+    QueueChanged {
+        queue: QueueSummary,
+    },
     /// The library changed: a scan finished, or a folder was added or removed (`AddRoot`
     /// emits it at once and again when its scan finishes), or a tag job wrote files (after
     /// its `JobFinished`: albums and artists may have changed). Re-read library views
@@ -59,13 +73,20 @@ pub enum Event {
     LibraryChanged,
     /// A play was recorded in history.
     HistoryChanged,
-    /// Playlists were created, edited, deleted, restored or purged; empty when it is not
-    /// known which (emptying the trash): re-fetch the list.
-    PlaylistsChanged { playlists: Vec<PlaylistId> },
+    /// Playlist summaries or entries may have changed: re-fetch the list.
+    /// An empty list means the affected playlist IDs are unknown.
+    PlaylistsChanged {
+        playlists: Vec<PlaylistId>,
+    },
     /// Data of these tracks changed: user data (rating, loved), and tags a tag job wrote
     ///; loudness values and other data in later versions. Re-read them where
     /// shown.
-    TracksChanged { tracks: Vec<TrackId> },
+    TracksChanged {
+        tracks: Vec<TrackId>,
+    },
+    LoudnessQueueChanged {
+        manual: LoudnessQueueStatus,
+    },
     /// The action journal changed: an action was recorded, or one was undone. Re-fetch
     /// `Actions` if you show it.
     ActionsChanged,
@@ -100,10 +121,14 @@ pub enum Event {
         confirmation: Box<PendingConfirmation>,
     },
     /// A pending confirmation was answered, expired or withdrawn (`outcome.reason`).
-    ConfirmationResolved { outcome: ConfirmationOutcome },
+    ConfirmationResolved {
+        outcome: ConfirmationOutcome,
+    },
     /// This subscriber fell behind and events were dropped: rebuild from `snapshot`
     /// (guarantee 4).
-    Resync { snapshot: Box<Snapshot> },
+    Resync {
+        snapshot: Box<Snapshot>,
+    },
     /// Grants were added, revoked or expired, or an agent's grants removed with it:
     /// re-fetch `Permissions` if you show them.
     PermissionsChanged,
@@ -112,7 +137,9 @@ pub enum Event {
     AgentsChanged,
     /// The waveform of a track was computed in the background and can now be queried
     /// (`Waveform`). Origin `null`. Feature `waveform`.
-    WaveformReady { track: TrackId },
+    WaveformReady {
+        track: TrackId,
+    },
     /// An automatic condition consumed both limits; origin is null and state is published first.
     PlaybackLimitReached {
         /// Frozen reason identifying the condition, including end_of_current for the natural boundary.

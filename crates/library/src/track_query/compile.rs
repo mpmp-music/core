@@ -103,6 +103,14 @@ pub(super) const fn user(
 /// Title is the exception: its search key falls back to the file name, so an untagged
 /// track sorts, compares and matches text by its file name, while `Missing { Title }` (and
 /// the unknown group of a Title facet) means "no title tag".
+pub(super) fn index_sort_column(field: &Field) -> Option<&'static str> {
+    match field {
+        Field::Title => Some("t.title_sort"),
+        Field::Artist => Some("t.artist_sort"),
+        _ => None,
+    }
+}
+
 pub(super) fn column(field: &Field) -> Option<Column> {
     use Kind::*;
     Some(match field {
@@ -286,7 +294,13 @@ impl Sql {
                 self.bind(crate::person::person_key(&normalize(name)));
                 self.push(")");
             }
-            Filter::Search { text } => self.search(text),
+            Filter::Search { text } => {
+                if let Some(query) = SearchQuery::parse(text) {
+                    self.search(&query, SearchFields::All);
+                } else {
+                    self.push("1");
+                }
+            }
             Filter::Missing { field } => match field {
                 Field::Tag { key } => {
                     // Empty values are never stored; `(track_id, key)` covers this probe.
@@ -475,20 +489,16 @@ impl Sql {
         Ok(())
     }
 
-    fn search(&mut self, text: &str) {
-        let Some(query) = SearchQuery::parse(text) else {
-            self.push("1");
-            return;
-        };
+    pub(super) fn search(&mut self, query: &SearchQuery, fields: SearchFields) {
         self.push("(1");
-        if let Some(expression) = query.fts_expression(&[]) {
+        if let Some(expression) = query.track_fts_expression(fields) {
             self.push(" AND t.id IN (SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ");
             self.bind(expression);
             self.push(")");
         }
         for term in &query.like_terms {
             self.push(" AND (");
-            for (i, column) in reads::TRACK_SEARCH_COLUMNS.iter().enumerate() {
+            for (i, column) in fields.track_columns().iter().enumerate() {
                 if i > 0 {
                     self.push(" OR ");
                 }
@@ -501,6 +511,16 @@ impl Sql {
             self.push(")");
         }
         self.push(")");
+    }
+
+    pub(super) fn check_param_count(&self) -> Result<()> {
+        if self.params.len() > MAX_PARAMS {
+            return Err(invalid(format!(
+                "query too large: {} values (at most {MAX_PARAMS})",
+                self.params.len()
+            )));
+        }
+        Ok(())
     }
 
     /// `ORDER BY` terms: the keys, then the stable tail.
@@ -526,9 +546,10 @@ impl Sql {
                 field => {
                     let column = column(field).expect("non-tag field");
                     self.uses(&column);
-                    self.push(column.key);
+                    let order_key = index_sort_column(field).unwrap_or(column.key);
+                    self.push(order_key);
                     self.push(" IS NULL, ");
-                    self.push(column.key);
+                    self.push(order_key);
                     self.push(direction);
                     self.push(", ");
                 }
@@ -556,12 +577,7 @@ pub(super) fn where_clause(sql: &mut Sql, filter: &Filter) -> Result<String> {
         cond.push("t.available = 1 AND ");
     }
     cond.filter(filter, 0)?;
-    if cond.params.len() > MAX_PARAMS {
-        return Err(invalid(format!(
-            "query too large: {} values (at most {MAX_PARAMS})",
-            cond.params.len()
-        )));
-    }
+    cond.check_param_count()?;
     sql.stats |= cond.stats;
     sql.user |= cond.user;
     sql.params.extend(cond.params);
@@ -601,9 +617,9 @@ impl Compiled {
         })
     }
 
-    pub(super) fn select_sql(&self) -> String {
+    pub(super) fn select_sql(&self, columns: &str) -> String {
         format!(
-            "SELECT t.id FROM tracks t{} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+            "SELECT {columns} FROM tracks t{} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
             self.joins, self.cond, self.order
         )
     }

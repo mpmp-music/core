@@ -9,6 +9,41 @@ use super::*;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum Query {
+    /// Private restore history and unacknowledged host preferences. Trusted UI only.
+    SafetyBackups,
+    /// Trusted startup read. Returns SafetyBackups with an empty copies array.
+    PendingRestore,
+    /// Read provider capabilities, opt-in settings, current network state and global delay.
+    MetadataSettings,
+    /// Photos of the view's artists (album groups unless `view` says `person`), automatic
+    /// work and a batch of names in track-count order. Feature `artist_photo_backlog`.
+    /// The limit caps the returned names at 100.
+    ArtistPhotoBacklog {
+        limit: u32,
+        #[serde(default)]
+        view: ArtistView,
+    },
+    /// Names of the view's artists with a pending photo choice, in the same order as the backlog.
+    ArtistPhotoChoices {
+        #[serde(default)]
+        offset: u32,
+        limit: u32,
+        #[serde(default)]
+        view: ArtistView,
+    },
+    /// Read local or adopted lyrics at final track-relative playback times, without raw text or network access.
+    PlaybackLyrics { track: TrackId },
+    /// Artist image reference from the local catalog and private cache. Feature `artist_images`.
+    ArtistImage { view: ArtistView, name: String },
+    /// Read the target's mode, revision, lookup state and retry information.
+    MetadataStatus { target: MetadataTarget },
+    /// Read up to twenty temporary candidate summaries with short excerpts.
+    MetadataCandidates { target: MetadataTarget },
+    /// Read all candidate lines from the current snapshot, before user delay.
+    MetadataCandidatePreview {
+        target: MetadataTarget,
+        candidate_id: String,
+    },
     /// The player's state: play state, current track, position, queue summary, settings.
     Snapshot,
     /// Authoritative job state, including its full terminal report or failure. Feature
@@ -45,12 +80,28 @@ pub enum Query {
         /// Omit for mixed results. Other lists are empty for a selected kind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<SearchKind>,
+        /// Track fields to match, including for `tracks_total`. Omit for `all`.
+        /// Album and artist matching is independent of this setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields: Option<SearchFields>,
         #[serde(default)]
         /// Nonzero requires kind; mixed search rejects it as invalid/out_of_range,
         /// field query.offset.
         offset: u32,
         /// The most rows of each kind, cut to `limits.max_track_page`; 0 only counts.
         limit: u32,
+    },
+    /// Alphabetic sections of an unpaged list. Tracks use the same filter as Tracks.
+    /// Artists use the list's ascending name order and optionally the person view.
+    /// Numeric sorts have no alphabetic sections.
+    #[serde(rename = "library.sections")]
+    Sections {
+        list: SectionList,
+        sort: AlbumSort,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<Filter>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artist_view: Option<ArtistView>,
     },
     /// The album grid, a page at a time (available tracks only).
     Albums {
@@ -123,6 +174,17 @@ pub enum Query {
         offset: u32,
         /// The most rows to return, cut to `limits.max_page`; 0 only counts.
         limit: u32,
+    },
+    /// Automatic local album cover for an artist page. Feature `artist_cover_fallback`.
+    ArtistCover {
+        /// Same scope as ArtistAlbums. Defaults to album_group.
+        #[serde(default)]
+        view: Option<ArtistView>,
+        /// At most limits.max_artist_name_bytes UTF-8 bytes.
+        name: String,
+        /// All tracks whose thumbnails failed during this selection. Defaults to empty.
+        #[serde(default)]
+        exclude: Vec<TrackId>,
     },
     /// Plays, newest first; every recorded play (also of tracks now unavailable).
     History {
@@ -203,6 +265,11 @@ pub enum Query {
     Waveform { track: TrackId },
     /// Cached computed loudness (feature `automatic_loudness`); never starts a scan.
     Loudness { track: TrackId },
+    /// Measurement counts and the state of the manual measurement lane.
+    LoudnessStatus,
+    /// Whether any row in the selected list has gain_data none. An empty list returns false.
+    /// Feature `loudness_needed`. Available to the same callers as other library reads.
+    LoudnessNeeded { list: LoudnessList },
     /// Preview embedded front-cover edits without modifying music files or reserving them.
     /// Reports actual display fallbacks, format scope and the required undo storage.
     CoverEditPreview {
@@ -248,6 +315,21 @@ pub enum SearchKind {
     /// Complete matching album artists.
     Artists,
     /// Decode-only fallback; never send it. Rejected in queries.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Track fields to match in quick search and search contexts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SearchFields {
+    /// Title, artist, album, album artist and genre.
+    #[default]
+    All,
+    /// Title and track artist.
+    Names,
+    /// Decode-only fallback; never send it. Rejected in queries and commands.
     #[serde(other)]
     Unknown,
 }
@@ -312,12 +394,89 @@ pub enum AlbumSort {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SectionList {
+    Albums,
+    Tracks,
+    Artists,
+    /// Decode-only fallback for a value this build does not know; never send it.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Section {
+    /// A–Z or #, in list order.
+    pub key: String,
+    /// Zero-based offset of the first row in this section.
+    pub offset: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum QueryResult {
+    SafetyBackups {
+        copies: Vec<SafetyCopy>,
+        pending: Option<PendingRestore>,
+    },
+    MetadataSettings {
+        network_enabled: bool,
+        allow_metered: bool,
+        lyrics_delay_ms: i32,
+        network_state: MetadataNetworkState,
+        providers: Vec<MetadataProvider>,
+        /// The user had switched on an artist picture source that no longer exists.
+        /// `dismiss_artist_source_notice` or enabling the current source clears it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        artist_source_replaced: bool,
+    },
+    ArtistPhotoBacklog {
+        total: u32,
+        with_picture: u32,
+        remaining: u32,
+        needs_choice: u32,
+        nothing_found: u32,
+        #[serde(default)]
+        failed: u32,
+        #[serde(default)]
+        excluded: u32,
+        next: Vec<String>,
+        blocked: Option<ContractError>,
+    },
+    ArtistPhotoChoices {
+        total: u32,
+        names: Vec<String>,
+    },
+    PlaybackLyrics {
+        lyrics: Option<PlaybackLyrics>,
+        instrumental: bool,
+        track_delay_ms: Option<i32>,
+        effective_delay_ms: i32,
+        status: MetadataStatus,
+    },
+    MetadataStatus {
+        status: MetadataStatus,
+    },
+    MetadataCandidates {
+        revision: String,
+        expires_at_ms: Option<i64>,
+        candidates: Vec<MetadataCandidate>,
+    },
+    MetadataCandidatePreview {
+        lines: Vec<MetadataPreviewLine>,
+    },
+    /// Answer to library.sections.
+    #[serde(rename = "library.sections")]
+    Sections {
+        sections: Vec<Section>,
+    },
     /// Answer to Job: authoritative run-local state and the full retained outcome.
-    Job { job: JobInfo },
+    Job {
+        job: JobInfo,
+    },
     /// Answer to Jobs: compact summaries, without failure messages or diagnostic paths.
     Jobs {
         jobs: Vec<JobSummary>,
@@ -326,7 +485,9 @@ pub enum QueryResult {
         next_offset: Option<u32>,
     },
     /// Answer to `Snapshot`.
-    Snapshot { snapshot: Box<Snapshot> },
+    Snapshot {
+        snapshot: Box<Snapshot>,
+    },
     /// Answer to `QueuePage`.
     QueuePage {
         /// The queue's revision this page was read at.
@@ -340,9 +501,13 @@ pub enum QueryResult {
         entries: Vec<QueueEntry>,
     },
     /// Answer to `Search`.
-    Search { results: SearchResults },
+    Search {
+        results: SearchResults,
+    },
     /// Answer to `TrackRows`, in requested order, excluding missing IDs.
-    TrackRows { tracks: Vec<TrackInfo> },
+    TrackRows {
+        tracks: Vec<TrackInfo>,
+    },
     /// Answer to `Albums` and `ArtistAlbums`.
     Albums {
         albums: Vec<AlbumSummary>,
@@ -353,8 +518,19 @@ pub enum QueryResult {
         /// The `offset` of the next page; `null` after the last page or an empty one.
         next_offset: Option<u32>,
     },
+    ArtistImage {
+        image: Option<ArtistImage>,
+        status: MetadataStatus,
+    },
+    /// Local cover reference for cover_thumbnail. Both fields are null when exhausted.
+    ArtistCover {
+        album: Option<String>,
+        track: Option<TrackId>,
+    },
     /// Answer to `Album`.
-    Album { album: AlbumDetail },
+    Album {
+        album: AlbumDetail,
+    },
     /// Answer to `Tracks`.
     Tracks {
         tracks: Vec<TrackInfo>,
@@ -420,7 +596,9 @@ pub enum QueryResult {
         next_offset: Option<u32>,
     },
     /// Answer to `Roots`.
-    Roots { roots: Vec<RootInfo> },
+    Roots {
+        roots: Vec<RootInfo>,
+    },
     /// Answer to `Actions`.
     Actions {
         actions: Vec<ActionSummary>,
@@ -432,7 +610,9 @@ pub enum QueryResult {
         next_offset: Option<u32>,
     },
     /// Answer to `Agents`.
-    Agents { agents: Vec<AgentInfo> },
+    Agents {
+        agents: Vec<AgentInfo>,
+    },
     /// Answer to `Permissions`.
     Permissions {
         grants: Vec<Grant>,
@@ -456,7 +636,34 @@ pub enum QueryResult {
     },
     /// Answer to `Loudness`; null when not measured or invalidated. File tags remain
     /// available through TrackInfo.replay_gain regardless of this derived cache.
-    Loudness { loudness: Option<LoudnessInfo> },
+    Loudness {
+        loudness: Option<LoudnessInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial: Option<LoudnessPartialInfo>,
+    },
+    LoudnessStatus {
+        measured: u64,
+        tagged: u64,
+        partial: u64,
+        pending: u64,
+        /// Eligible for the current host's all_pending policy, including queued tracks.
+        #[serde(default)]
+        batch_pending: u64,
+        /// Eligible for all_pending and not already in the manual queue.
+        #[serde(default)]
+        outside_queue: u64,
+        /// Failed current file versions, excluded from pending, partial and tagged.
+        #[serde(default)]
+        failed: u64,
+        /// First 1000 failures by track ID. retry_failed selects all available failures.
+        #[serde(default)]
+        failures: Vec<LoudnessFailure>,
+        manual: LoudnessQueueStatus,
+    },
+    /// Answer to LoudnessNeeded.
+    LoudnessNeeded {
+        needed: bool,
+    },
     /// Answer to CoverEditPreview: read-only effects and exclusions; not a file reservation.
     CoverEditPreview {
         /// Inspected selected files, including unchanged files.
@@ -475,7 +682,9 @@ pub enum QueryResult {
         skipped: Vec<TagFileResult>,
     },
     /// The query failed.
-    Err { error: ContractError },
+    Err {
+        error: ContractError,
+    },
     /// Answer to OutputDevices. Inventory overflow returns invalid/out_of_range; smaller pages cannot remedy it.
     OutputDevices {
         /// Cached discovery generation.
@@ -508,6 +717,10 @@ pub enum QueryResult {
         playback_limits: PlaybackLimitsInfo,
         /// Snapshot.now_ms clock for display interpolation.
         now_ms: u64,
+        /// Sequence of the published snapshot whose limits were sampled, even if
+        /// neither limit is active. Absent in older core replies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
     },
     /// Decode-only fallback for a value this build does not know; never send it.
     #[serde(other)]

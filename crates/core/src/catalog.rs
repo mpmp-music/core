@@ -4,6 +4,7 @@
 //!
 //! Errors are contract errors, with the library's stable codes.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use mpmp_media_io::MediaUri;
@@ -11,7 +12,7 @@ use mpmp_media_io::MediaUri;
 use crate::contract::{
     ActionId, Command, ContractError, EndReason, ErrorCode, Grant, GrantId, JobOutcome, Lyrics,
     ObjectRef, Origin, PlayContext, PlaylistId, PlaylistReceipt, Query, QueryResult, RootId,
-    TagChange, TrackId, TrackInfo, Waveform,
+    TagChange, TrackId, TrackInfo, Waveform, WorkGrouping,
 };
 use crate::permissions::{StoredAgent, StoredPermissions};
 
@@ -23,7 +24,10 @@ mod library;
 mod playlists;
 mod query;
 
-pub(crate) use convert::{cover_change, placeholder};
+pub(crate) use convert::{
+    context_summary, contract_query, cover_change, lyrics_info, placeholder, track_info,
+    track_query,
+};
 #[cfg(test)]
 pub(crate) use errors::library_error;
 
@@ -45,6 +49,11 @@ pub trait Browse: Send + Sync + 'static {
     /// The tracks a play context stands for, in play order. Core checks the ids of a
     /// `Tracks` context itself; an unknown album or playlist is `not_found`.
     fn context_tracks(&self, context: &PlayContext) -> Result<Vec<TrackId>, ContractError>;
+
+    /// Optional display label for a named album or playlist playback context.
+    fn play_context_label(&self, _context: &PlayContext) -> Option<String> {
+        None
+    }
 
     /// Library queries (search, albums, artists, history, roots, tracks, playlists). Runs
     /// on the caller's thread against read connections ; never called for queue or
@@ -249,6 +258,16 @@ pub trait LibraryRoots: Send + Sync + 'static {
 
 /// Records user data changes and describes or applies journal undo operations.
 pub trait Actions: Send + Sync + 'static {
+    fn set_album_work_grouping(
+        &self,
+        _album: &str,
+        _mode: WorkGrouping,
+        _origin: &Origin,
+        _grant: Option<GrantId>,
+    ) -> Result<Recorded<()>, ContractError> {
+        Err(not_supported("album work grouping"))
+    }
+
     /// User data, stored in the library only (not in the files). Ratings are 1–5. Returns
     /// the tracks that changed (unknown ids and tracks that already have the value are
     /// left out).
@@ -321,6 +340,11 @@ pub trait Actions: Send + Sync + 'static {
 
 /// Reports storage capabilities and health and checks commands before execution.
 pub trait CatalogChecks: Send + Sync + 'static {
+    /// Whether this catalog supports alphabetic sections and album work grouping.
+    fn sort_index_and_works(&self) -> bool {
+        false
+    }
+
     /// Storage writes are opt-in for catalogs. Desktop Library forwards its backend's capabilities.
     fn storage_write_capabilities(&self) -> mpmp_storage::WriteCapabilities {
         mpmp_storage::WriteCapabilities {
@@ -398,6 +422,10 @@ pub trait AgentPermissions: Send + Sync + 'static {
 
 /// Reads covers and lyrics and manages the derived waveform cache.
 pub trait MediaResources: Browse {
+    /// Optional persistent metadata backend.
+    fn metadata_store(&self) -> Option<&mpmp_library::Library> {
+        None
+    }
     /// Cover image for a track (embedded, or a cover file next to it), read on the
     /// caller's thread. Binary, so it is not part of the JSON contract; adapters serve it
     /// their own way (e.g. a custom URL scheme in the desktop app).
@@ -472,6 +500,13 @@ pub trait Loudness: Browse {
         false
     }
 
+    fn loudness_file_stamp(
+        &self,
+        path: &Path,
+    ) -> mpmp_storage::StorageResult<mpmp_storage::FileStamp> {
+        mpmp_storage::FileStamp::local(path)
+    }
+
     fn loudness_source(
         &self,
         _track: TrackId,
@@ -489,12 +524,157 @@ pub trait Loudness: Browse {
         Ok(None)
     }
 
-    /// A page of the tracks an automatic pass looks at (after track id `after`), with what
-    /// the cache holds for each.
-    fn automatic_loudness_tracks(
+    fn loudness_partial(
         &self,
-        _after: i64,
-    ) -> Result<Vec<mpmp_library::AutomaticLoudnessTrack>, ContractError> {
+        _track: TrackId,
+    ) -> Result<Option<mpmp_library::LoudnessPartial>, ContractError> {
+        Ok(None)
+    }
+
+    fn store_loudness_partial(
+        &self,
+        _track: TrackId,
+        _partial: mpmp_library::LoudnessPartial,
+    ) -> Result<bool, ContractError> {
+        Ok(false)
+    }
+
+    fn discard_loudness_partial(
+        &self,
+        _track: TrackId,
+        _saved: mpmp_library::LoudnessPartial,
+    ) -> Result<(), ContractError> {
+        Err(not_supported("loudness checkpoints"))
+    }
+
+    fn store_loudness_failure(
+        &self,
+        _track: TrackId,
+        _version: String,
+        _code: ErrorCode,
+        _detail: String,
+    ) -> Result<bool, ContractError> {
+        Err(not_supported("loudness failures"))
+    }
+
+    fn loudness_candidates(
+        &self,
+        _source: mpmp_library::LoudnessCandidates<'_>,
+        _limit: usize,
+        _current: Option<TrackId>,
+        _exclude_tags: bool,
+        _deferred: &str,
+    ) -> Result<Vec<TrackId>, ContractError> {
+        Ok(vec![])
+    }
+
+    fn tracks_loudness_needed(&self, ids: &[TrackId]) -> Result<bool, ContractError> {
+        let tracks = self.tracks(ids)?;
+        Ok(tracks.len() < ids.len()
+            || tracks
+                .iter()
+                .any(|track| track.gain_data == crate::contract::GainData::None))
+    }
+
+    fn loudness_status(
+        &self,
+        _exclude_tags: bool,
+    ) -> Result<(mpmp_library::LoudnessCounts, mpmp_library::LoudnessLane), ContractError> {
+        Ok((Default::default(), self.loudness_lane()?))
+    }
+
+    fn enqueue_loudness(
+        &self,
+        _scope: mpmp_library::LoudnessEnqueue,
+        _priority: Vec<TrackId>,
+        _exclude_tags: bool,
+        _consent: Option<mpmp_library::LoudnessOverrides>,
+    ) -> Result<mpmp_library::LoudnessEnqueueResult, ContractError> {
+        Err(not_supported("loudness queue"))
+    }
+
+    fn loudness_lane(&self) -> Result<mpmp_library::LoudnessLane, ContractError> {
+        Ok(Default::default())
+    }
+
+    fn pause_loudness_lane(
+        &self,
+        _reason: Option<&'static str>,
+        _overrides: mpmp_library::LoudnessOverrides,
+    ) -> Result<(), ContractError> {
+        Err(not_supported("loudness queue"))
+    }
+
+    fn clear_loudness_lane(&self) -> Result<bool, ContractError> {
+        Err(not_supported("loudness queue"))
+    }
+
+    fn loudness_writes(&self) -> (u64, Option<TrackId>) {
+        (0, None)
+    }
+
+    fn pending_root_grants(&self) -> bool {
+        false
+    }
+
+    fn retry_root_grants(&self) -> Result<Vec<RootId>, ContractError> {
+        Ok(vec![])
+    }
+
+    fn loudness_wait_for_access(
+        &self,
+        _track: TrackId,
+        _version: &str,
+        _denied: bool,
+    ) -> Result<bool, ContractError> {
+        Ok(false)
+    }
+
+    fn loudness_queue_entries(
+        &self,
+    ) -> Result<Vec<mpmp_library::LoudnessQueueEntry>, ContractError> {
+        Ok(vec![])
+    }
+
+    fn save_loudness_retries(
+        &self,
+        _retries: Vec<(mpmp_library::TrackId, String, mpmp_library::LoudnessRetry)>,
+    ) -> Result<Vec<mpmp_library::TrackId>, ContractError> {
+        Ok(vec![])
+    }
+
+    fn reserve_loudness_rescan(
+        &self,
+        _track: TrackId,
+        _version: String,
+        _now_ms: i64,
+        _since_ms: i64,
+        _limit: u32,
+    ) -> Result<bool, ContractError> {
+        Ok(true)
+    }
+
+    fn reconcile_loudness_lane(
+        &self,
+        _track: Option<TrackId>,
+        _expired: Vec<(mpmp_library::TrackId, String)>,
+    ) -> Result<(mpmp_library::LoudnessLane, Option<u64>), ContractError> {
+        Ok((self.loudness_lane()?, None))
+    }
+
+    fn repair_loudness_statistics(
+        &self,
+        _track: TrackId,
+        _statistics: Vec<u8>,
+    ) -> Result<bool, ContractError> {
+        Ok(false)
+    }
+
+    fn loudness_albums_to_rebuild(
+        &self,
+        _after: &str,
+        _limit: usize,
+    ) -> Result<Vec<mpmp_library::AlbumKey>, ContractError> {
         Ok(vec![])
     }
 
@@ -712,7 +892,7 @@ pub(crate) fn track_not_found(track: TrackId) -> ContractError {
         .with_missing(vec![ObjectRef::Track { id: track }])
 }
 
-fn not_supported(what: &str) -> ContractError {
+pub(crate) fn not_supported(what: &str) -> ContractError {
     ContractError::unsupported(
         ErrorCode::NotImplemented,
         format!("{what} are not supported by this catalog"),
@@ -768,6 +948,7 @@ pub struct Undone {
     pub playlists: Vec<PlaylistId>,
     /// Library folders that were removed or brought back.
     pub roots: Vec<RootId>,
+    pub albums: bool,
     /// A folder came back: its tracks return with the next scan, which core starts.
     pub rescan: bool,
 }
@@ -829,6 +1010,10 @@ impl From<JobOutcome> for ScanResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanEvent {
+    TracksChanged {
+        scan: u64,
+        tracks: Vec<TrackId>,
+    },
     Diagnostics {
         scan: u64,
         diagnostics: Arc<mpmp_library::ScanDiagnostics>,

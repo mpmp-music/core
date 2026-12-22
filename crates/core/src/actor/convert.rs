@@ -2,34 +2,17 @@ use super::*;
 
 /// The contract code for an engine failure to open or play a file.
 pub(super) fn engine_error(e: &EngineError) -> ContractError {
-    let code = match e {
-        EngineError::Source(mpmp_media_io::Error::Open { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            ErrorCode::FileMissing
-        }
-        EngineError::Source(mpmp_media_io::Error::Io(source))
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            ErrorCode::FileMissing
-        }
-        EngineError::Source(_) => ErrorCode::OpenFailed,
-        EngineError::Unsupported(_) => ErrorCode::UnsupportedFormat,
-        EngineError::Decode(_) => ErrorCode::DecodeError,
-        EngineError::Output(_) => ErrorCode::OutputFailed,
-    };
-    ContractError::failed(code, e.to_string())
+    ContractError::failed(engine_failure_code(e.kind()), e.to_string())
 }
 
-/// The engine reports failures as text (its `EngineError` display): the code, best
-/// effort.
-pub(super) fn engine_failure_code(reason: &str) -> ErrorCode {
-    if reason.starts_with("cannot open") {
-        ErrorCode::OpenFailed
-    } else if reason.starts_with("unsupported") || reason.starts_with("not supported") {
-        ErrorCode::UnsupportedFormat
-    } else {
-        ErrorCode::DecodeError
+pub(super) fn engine_failure_code(kind: mpmp_engine::FailureKind) -> ErrorCode {
+    use mpmp_engine::FailureKind;
+    match kind {
+        FailureKind::Missing => ErrorCode::FileMissing,
+        FailureKind::Open => ErrorCode::OpenFailed,
+        FailureKind::Unsupported => ErrorCode::UnsupportedFormat,
+        FailureKind::Decode => ErrorCode::DecodeError,
+        FailureKind::Output => ErrorCode::OutputFailed,
     }
 }
 
@@ -40,6 +23,7 @@ pub(super) fn unix_ms() -> i64 {
 }
 
 pub(super) fn convert_signal_path(path: &SignalPath) -> SignalPathInfo {
+    let codec = path.source.codec.to_lowercase();
     SignalPathInfo {
         share_mode: Some(match path.share_mode {
             mpmp_engine::output::ShareMode::Shared => crate::contract::OutputShareMode::Shared,
@@ -50,7 +34,14 @@ pub(super) fn convert_signal_path(path: &SignalPath) -> SignalPathInfo {
         output_device_id: None,
         backend: Some(crate::contract::OutputBackend::Cpal),
         sample_integrity: Some(crate::contract::SampleIntegrity::Unverified),
-        codec: path.source.codec.to_lowercase(),
+        source: Some(crate::contract::SignalSourceInfo {
+            decoder: crate::contract::DecoderInfo {
+                codec: codec.clone(),
+                implementation: path.source.decoder.into(),
+            },
+        }),
+        output_latency: None,
+        codec,
         lossless: path.source.lossless,
         source_rate: path.source.sample_rate,
         source_channels: path.source.channels,

@@ -50,6 +50,7 @@
         "skip_count": 1,
         "last_played_at_ms": 1792454400000,
         "first_played_at_ms": 1745100000000,
+        "gain_data": "tags",
         "replay_gain": {
           "track_gain_db": -7.9,
           "track_peak": 0.98,

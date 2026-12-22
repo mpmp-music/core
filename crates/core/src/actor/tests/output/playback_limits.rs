@@ -169,7 +169,10 @@ fn rendered_successor_is_discarded_and_repeat_one_cannot_cross_the_boundary() {
         assert!(actor.engine.heard(mpmp_engine::EntryId(next)).is_none());
         assert_eq!(actor.playback.queue.repeat(), repeat);
         assert_eq!(actor.playback.resume_at, Some((entry, 0)));
-        assert_eq!(actor.playback_limits_info(), PlaybackLimitsInfo::default());
+        assert_eq!(
+            actor.playback_limits_info(actor.now_ms()),
+            PlaybackLimitsInfo::default()
+        );
         assert_eq!(
             effects(&events),
             vec![(
@@ -238,7 +241,10 @@ fn seek_to_end_stops_even_while_paused_and_consumes_both_conditions() {
         actor.seek_to(entry, duration).unwrap();
         assert_eq!(actor.playback.state, PlayState::Stopped);
         assert!(!actor.engine.is_active());
-        assert_eq!(actor.playback_limits_info(), PlaybackLimitsInfo::default());
+        assert_eq!(
+            actor.playback_limits_info(actor.now_ms()),
+            PlaybackLimitsInfo::default()
+        );
         assert_eq!(
             effects(&events),
             vec![(
@@ -371,7 +377,10 @@ fn suspend_expiry_closes_first_wake_callback_before_actor_runs() {
     assert_eq!(actor.playback.state, PlayState::Paused);
     assert!(!actor.engine.is_active());
     assert!(actor.output.output_at.is_some());
-    assert_eq!(actor.playback_limits_info(), PlaybackLimitsInfo::default());
+    assert_eq!(
+        actor.playback_limits_info(actor.now_ms()),
+        PlaybackLimitsInfo::default()
+    );
     let entry = actor.current_entry().unwrap();
     assert_eq!(
         effects(&events),
@@ -413,7 +422,10 @@ fn expiry_in_paused_and_stopped_states_never_starts_output() {
         );
         assert_eq!(device.lock().unwrap().open_attempts, opens);
         assert_eq!(effects(&events).len(), 1);
-        assert_eq!(actor.playback_limits_info(), PlaybackLimitsInfo::default());
+        assert_eq!(
+            actor.playback_limits_info(actor.now_ms()),
+            PlaybackLimitsInfo::default()
+        );
     }
 }
 
@@ -475,6 +487,8 @@ fn current_decode_failure_stops_without_successor_and_device_loss_preserves_limi
     let entry = actor.current_entry().unwrap();
     let events = subscribe(&mut actor);
     actor.on_engine(EngineEvent::TrackFailed {
+        kind: mpmp_engine::FailureKind::Decode,
+        has_audio: false,
         entry: mpmp_engine::EntryId(instance),
         reason: "decode error: injected current failure".into(),
     });
@@ -516,7 +530,7 @@ fn timer_replacement_cancellation_bounds_and_clock_domains() {
     actor.epoch = Instant::now() - Duration::from_secs(100_000);
     assert_eq!(
         actor
-            .playback_limits_info()
+            .playback_limits_info(actor.now_ms())
             .sleep_timer
             .unwrap()
             .remaining_ms,
@@ -560,10 +574,16 @@ fn nothing_playing_expected_cancel_and_explicit_stop() {
     assert_eq!(actor.limits.stop_after_current, instance);
     timer(&mut actor, 1000);
     actor.stop(&Origin::Ui);
-    assert_eq!(actor.playback_limits_info(), PlaybackLimitsInfo::default());
+    assert_eq!(
+        actor.playback_limits_info(actor.now_ms()),
+        PlaybackLimitsInfo::default()
+    );
     timer(&mut actor, 1000);
     assert!(actor.stop(&Origin::Ui));
-    assert_eq!(actor.playback_limits_info(), PlaybackLimitsInfo::default());
+    assert_eq!(
+        actor.playback_limits_info(actor.now_ms()),
+        PlaybackLimitsInfo::default()
+    );
 }
 
 #[test]
@@ -783,7 +803,10 @@ fn sleep_expiry_on_a_fully_paused_or_stopped_transport_never_touches_output_or_p
         assert_eq!(actor.engine.output_generation(), generation);
         assert_eq!(actor.engine.callback_count(), callbacks);
         assert_eq!(device.lock().unwrap().open_attempts, opens);
-        assert_eq!(actor.playback_limits_info(), PlaybackLimitsInfo::default());
+        assert_eq!(
+            actor.playback_limits_info(actor.now_ms()),
+            PlaybackLimitsInfo::default()
+        );
         assert_eq!(effects(&events).len(), 1);
     }
 }
@@ -1033,6 +1056,7 @@ fn eof_during_navigation_preparation_cannot_end_the_committed_instance() {
         let (release, released) = crossbeam_channel::bounded(1);
         *resolver.gate.lock().unwrap() = Some((entered, released));
         let live = output(&device);
+        let old_request = actor.engine.drain_epoch();
         let queued = actor.engine_events.clone();
         *catalog.context.lock().unwrap() = vec![TrackId(2)];
         let nav = match navigation {
@@ -1087,7 +1111,7 @@ fn eof_during_navigation_preparation_cannot_end_the_committed_instance() {
         // A terminal fact delivered after the handoff must be harmless as well. This
         // assertion specifically rules out relying solely on a pre-commit drain.
         actor.on_engine(EngineEvent::EndOfQueue {
-            entry: mpmp_engine::EntryId(first),
+            request: old_request,
         });
         assert_eq!(actor.playback.playing.as_ref().unwrap().instance, second);
         assert_eq!(actor.playback.state, PlayState::Playing);
@@ -1231,19 +1255,7 @@ fn guarded_and_unlimited_navigation_skip_bad_candidates_with_identical_facts() {
                         .collect();
                     assert_eq!(history[0].0, TrackId(1));
                     assert_eq!(history[0].1, EndReason::Skipped);
-                    if expected_state == PlayState::Paused {
-                        assert_eq!(
-                            history.len(),
-                            1,
-                            "unheard paused failures have no play record"
-                        );
-                    } else {
-                        assert_eq!(history.len(), 2);
-                        assert_eq!(
-                            (history[1].0, history[1].1, history[1].4),
-                            (TrackId(2), EndReason::Failed, 0)
-                        );
-                    }
+                    assert_eq!(history.len(), 1, "unheard failures have no play record");
                     outcomes.push((
                         failures,
                         history,
@@ -1363,7 +1375,7 @@ fn media_failure_facts_survive_a_later_output_failure_without_committing_navigat
     let response = request(
         &mut actor,
         Command::Play {
-            context: context.clone(),
+            context,
             start: 0,
             start_track: None,
         },
@@ -1386,12 +1398,7 @@ fn media_failure_facts_survive_a_later_output_failure_without_committing_navigat
         .collect();
     assert_eq!(failures, vec![(ErrorCode::UnsupportedFormat, false)]);
     let history = catalog.plays.lock().unwrap();
-    assert_eq!(history.len(), 1);
-    assert_eq!(
-        (history[0].track, history[0].ended, history[0].played_ms),
-        (TrackId(2), EndReason::Failed, 0)
-    );
-    assert_eq!(history[0].context, Some(context));
+    assert!(history.is_empty());
 }
 
 #[test]
@@ -1474,7 +1481,7 @@ fn limited_clock_reports_precision_without_disabling_core_or_sleep_timer() {
     timer(&mut actor, 1000);
     assert_eq!(
         actor
-            .playback_limits_info()
+            .playback_limits_info(actor.now_ms())
             .sleep_timer
             .unwrap()
             .includes_suspend,

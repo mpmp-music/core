@@ -551,6 +551,44 @@ fn one_scan_at_a_time_and_cancel() {
 }
 
 #[test]
+fn cover_access_ends_with_release_and_removal() {
+    let Some(s) = Setup::new() else { return };
+    s.scan();
+    let track = s.by_path("Artist A/Album One (2001)/01 First Light.flac");
+    let root = s.lib.roots().unwrap()[0].id;
+    assert!(s.lib.cover_art(track.id).unwrap().is_some());
+    // The lease a cover server holds; releasing the folder waits for it.
+    let lease = s.lib.cover_lease(track.id).unwrap().expect("shown track");
+    assert!(s.lib.suspend_root(root).unwrap());
+    assert!(
+        !s.lib
+            .wait_root_idle(root, std::time::Duration::from_millis(50))
+            .unwrap()
+    );
+    drop(lease);
+    assert!(
+        s.lib
+            .wait_root_idle(root, std::time::Duration::from_secs(1))
+            .unwrap()
+    );
+    // Released: no lease, and the file is not opened.
+    assert!(s.lib.cover_lease(track.id).unwrap().is_none());
+    assert!(s.lib.cover_art(track.id).is_err());
+    assert!(s.lib.resume_root(root).unwrap());
+    assert!(s.lib.cover_lease(track.id).unwrap().is_some());
+    // Removed: the track is unavailable; no lease and no cover, without touching the file.
+    s.lib.remove_root(root, UI).unwrap();
+    assert!(s.lib.cover_lease(track.id).unwrap().is_none());
+    assert_eq!(s.lib.cover_art(track.id).unwrap(), None);
+    assert!(
+        s.lib
+            .cover_lease(mpmp_library::TrackId(i64::MAX))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn cover_art_embedded_then_folder() {
     let Some(s) = Setup::new() else { return };
     s.scan();

@@ -2,6 +2,24 @@ use super::*;
 use crate::db::reads;
 
 impl Library {
+    pub fn album_sections(&self, sort: AlbumSort) -> Result<Vec<crate::Section>> {
+        self.inner
+            .pool
+            .read(|conn| reads::album_sections(conn, sort))
+    }
+
+    pub fn artist_sections(&self, view: crate::ArtistView) -> Result<Vec<crate::Section>> {
+        self.inner
+            .pool
+            .read(|conn| reads::artist_sections(conn, view))
+    }
+
+    pub fn track_sections(&self, query: &TrackQuery) -> Result<Vec<crate::Section>> {
+        self.inner
+            .pool
+            .read(|conn| crate::track_query::sections(conn, query))
+    }
+
     // ---- reads (read pool; never wait for the writer) ---
 
     pub fn track(&self, id: TrackId) -> Result<Option<Track>> {
@@ -55,6 +73,18 @@ impl Library {
         page: Page,
         view: crate::ArtistView,
     ) -> Result<SearchResults> {
+        self.search_page_with_fields(text, kind, page, view, crate::SearchFields::All)
+    }
+
+    /// Search with a track field scope, applied to the track page and total.
+    pub fn search_page_with_fields(
+        &self,
+        text: &str,
+        kind: Option<crate::SearchKind>,
+        page: Page,
+        view: crate::ArtistView,
+        fields: crate::SearchFields,
+    ) -> Result<SearchResults> {
         self.inner.check_open()?;
         let Some(query) = SearchQuery::parse(text) else {
             return Ok(SearchResults::default());
@@ -63,7 +93,7 @@ impl Library {
             // One read transaction: all lists and totals come from the same snapshot.
             let tx = conn.unchecked_transaction()?;
             let tracks = if kind.is_none() || kind == Some(crate::types::SearchKind::Tracks) {
-                reads::search_tracks(&tx, &query, page)?
+                reads::search_tracks(&tx, &query, page, fields)?
             } else {
                 Vec::new()
             };
@@ -89,7 +119,8 @@ impl Library {
             } else {
                 Vec::new()
             };
-            let (tracks_total, albums_total, artists_total) = reads::search_totals(&tx, &query)?;
+            let (tracks_total, albums_total, artists_total) =
+                reads::search_totals(&tx, &query, fields)?;
             let artists_total = person.map_or(artists_total, |p| p.total);
             tx.commit()?;
             Ok(SearchResults {
@@ -133,6 +164,27 @@ impl Library {
             tx.commit()?;
             Ok(Paged { items, total })
         })
+    }
+
+    /// Automatic local fallback for an artist page. A future pinned album can take
+    /// precedence here. Retry failed thumbnails with their IDs in `exclude` for this
+    /// selection only. Exclusions never change artist participation counts.
+    pub fn artist_cover(
+        &self,
+        view: crate::ArtistView,
+        name: &str,
+        exclude: &[TrackId],
+    ) -> Result<Option<(AlbumKey, TrackId)>> {
+        self.inner.pool.read(|conn| {
+            let blocked = self.inner.file_access.blocked_roots();
+            reads::artist_cover(conn, view, name, &blocked, exclude)
+        })
+    }
+
+    pub fn album_work_grouping(&self, key: &AlbumKey) -> Result<Option<crate::WorkGrouping>> {
+        self.inner
+            .pool
+            .read(|conn| Ok(reads::album_summary(conn, key)?.map(|album| album.work_grouping)))
     }
 
     /// An album with its available tracks ordered by disc, track number and path.
@@ -205,7 +257,12 @@ impl Library {
         let Some((root, rel_path)) = self.inner.pool.read(|conn| reads::location(conn, id))? else {
             return Ok(None);
         };
-        Ok(Some(MediaUri::from_path(join_relative(&root, &rel_path))?))
+        let path = join_relative(&root, &rel_path);
+        let uri = match self.inner.storage.files.media_uri(&path)? {
+            Some(uri) => MediaUri::new(uri),
+            None => MediaUri::from_path(path)?,
+        };
+        Ok(Some(uri))
     }
 
     /// The part of its file a track of a CUE sheet plays ([`Track::cue`]), in frames at the
@@ -229,15 +286,42 @@ impl Library {
     /// `.jpg`/`.jpeg`/`.png` file in its folder. `None` for an unknown id or no image. Reads
     /// the disk on the calling thread; use [`AlbumSummary::art_track`] for albums. Images
     /// above 16 MiB and tag parsing above 32 MiB cumulative input are treated as absent.
+    ///
+    /// A track that is unavailable (its file was missing at the last scan, or its folder was
+    /// removed) has no cover here: its file is not opened.
     pub fn cover_art(&self, id: TrackId) -> Result<Option<CoverArt>> {
-        if self.track(id)?.is_none() {
-            return Ok(None);
-        }
-        let _access = self.file_lease(id)?;
-        let Some((root, rel_path)) = self.inner.pool.read(|conn| reads::location(conn, id))? else {
+        let Some(location) = self
+            .inner
+            .pool
+            .read(|conn| reads::cover_location(conn, id))?
+        else {
             return Ok(None);
         };
-        Ok(read_cover(&join_relative(&root, &rel_path))?)
+        let root = location.root;
+        let _access = self
+            .inner
+            .file_access
+            .acquire(root)
+            .ok_or(LibraryError::RootReleased(root))?;
+        Ok(crate::cover::read_cover_in(
+            self.inner.storage.files.as_ref(),
+            &join_relative(&location.root_path, &location.rel_path),
+        )?)
+    }
+
+    /// The lease to hold while serving a track's cover: `None` when the library does not
+    /// show the track (unknown, unavailable, its folder removed) or its folder is released.
+    /// One indexed lookup and the release barrier; the file is not touched. While the lease
+    /// is held, releasing the folder waits.
+    pub fn cover_lease(&self, id: TrackId) -> Result<Option<crate::FileLease>> {
+        let Some(location) = self
+            .inner
+            .pool
+            .read(|conn| reads::cover_location(conn, id))?
+        else {
+            return Ok(None);
+        };
+        Ok(self.inner.file_access.acquire(location.root))
     }
 
     /// Cover of a track shrunk to fit `max_edge` pixels on its longest edge, rounded up to
@@ -252,9 +336,26 @@ impl Library {
     /// tracks of an album share them. The folder is held under the limit of
     /// [`Library::set_cover_cache_limit`] by deleting the least recently used files.
     pub fn cover_thumbnail(&self, id: TrackId, max_edge: u32) -> Result<Option<CoverArt>> {
-        Ok(self
-            .cover_art(id)?
-            .map(|original| self.inner.thumbnails.thumbnail(original, max_edge)))
+        let Some(location) = self
+            .inner
+            .pool
+            .read(|conn| reads::cover_location(conn, id))?
+        else {
+            return Ok(None);
+        };
+        let root = location.root;
+        let _access = self
+            .inner
+            .file_access
+            .acquire(root)
+            .ok_or(LibraryError::RootReleased(root))?;
+        Ok(self.inner.thumbnails.read(
+            self.inner.storage.files.as_ref(),
+            id,
+            &location,
+            &join_relative(&location.root_path, &location.rel_path),
+            max_edge,
+        )?)
     }
 
     /// Sets the size the thumbnail cache is kept under, in bytes
@@ -281,6 +382,32 @@ impl Library {
             self.inner.storage.files.as_ref(),
             &join_relative(&root, &rel_path),
         )?)
+    }
+
+    /// Strict counterpart for online fallback. Inaccessible sources cannot establish absence.
+    pub fn checked_lyrics(&self, id: TrackId) -> Result<Option<Lyrics>> {
+        self.checked_lyrics_with(id, &mpmp_storage::LyricsCheck::default())
+    }
+
+    /// The catalog read and its connection finish before any provider I/O.
+    pub fn checked_lyrics_with(
+        &self,
+        id: TrackId,
+        check: &mpmp_storage::LyricsCheck,
+    ) -> Result<Option<Lyrics>> {
+        let _access = self.file_lease(id)?;
+        let path = self.inner.pool.read(|conn| Self::lyrics_path(conn, id))?;
+        Ok(crate::lyrics::find::checked_lyrics(
+            self.inner.storage.files.as_ref(),
+            &path,
+            check,
+        )?)
+    }
+
+    pub(crate) fn lyrics_path(conn: &rusqlite::Connection, id: TrackId) -> Result<PathBuf> {
+        let (root, path) = reads::location(conn, id)?
+            .ok_or_else(|| LibraryError::not_found(NotFound::Track, "unknown track"))?;
+        Ok(join_relative(&root, &path))
     }
 
     /// The cached waveform of a track (docs/design/media-resources.md), for the
@@ -376,9 +503,12 @@ impl Library {
             .iter()
             .map(|key| track_query::tag_key(key))
             .collect::<Result<Vec<_>>>()?;
-        self.inner
-            .pool
-            .read(|conn| reads::track_rows(conn, ids, &keys))
+        self.inner.pool.read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let rows = reads::track_rows(&tx, ids, &keys)?;
+            tx.commit()?;
+            Ok(rows)
+        })
     }
 
     /// The ids of the first `limit` tracks of `query`, in order (e.g. to snapshot a play

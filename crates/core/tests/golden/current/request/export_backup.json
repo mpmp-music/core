@@ -1,0 +1,9 @@
+{
+  "request_id": 124,
+  "idempotency_key": null,
+  "command": {
+    "type": "export_backup",
+    "path": "/music/collection.mpmpbackup",
+    "host": {}
+  }
+}

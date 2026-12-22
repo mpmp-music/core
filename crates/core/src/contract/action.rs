@@ -100,6 +100,10 @@ pub enum ActionDetails {
     SetRating {
         rating: Option<u8>,
     },
+    SetAlbumWorkGrouping {
+        album: String,
+        mode: WorkGrouping,
+    },
     SetLoved {
         loved: bool,
     },
@@ -141,6 +145,7 @@ pub enum ActionKind {
     CoverEdit,
     SetRating,
     SetLoved,
+    SetAlbumWorkGrouping,
     PlaylistCreate,
     PlaylistImport,
     PlaylistRename,

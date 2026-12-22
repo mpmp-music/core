@@ -147,7 +147,7 @@ impl Actor {
             let changed = settings != self.audio.replay_gain;
             if changed {
                 self.audio.replay_gain = settings;
-                self.regain();
+                self.regain_loaded(false, GainChangeReason::Settings);
                 self.audio_changed();
             }
             changed

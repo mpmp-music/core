@@ -134,6 +134,9 @@ pub enum Command {
     RemoveRoot { root: RootId },
     /// Rescans the library (the receipt's `job`; a running scan is joined).
     Rescan,
+    /// Changes classical work grouping for one album. Recorded and undoable.
+    #[serde(rename = "library.set_album_work_grouping")]
+    SetAlbumWorkGrouping { album: String, mode: WorkGrouping },
     /// Rates tracks. Stored in the library only, not in the files. Recorded (`set_rating`,
     /// undoable); tracks that already have that rating are left out of the action and of
     /// `TracksChanged`.
@@ -269,6 +272,22 @@ pub enum Command {
         #[serde(default)]
         name: Option<String>,
     },
+    /// UI only. Confirm that the host settings of this restore have reached disk.
+    AcknowledgeRestore { safety_id: String },
+    /// UI only. Write a portable backup to a local staging path. Host supplies only portable preferences.
+    ExportBackup {
+        path: String,
+        host: serde_json::Value,
+    },
+    /// UI only. Validate and match a backup without changing data. A safety copy uses safety:<id>.
+    InspectBackup { path: String },
+    /// UI only. After confirmation, replace user data. Host is the CURRENT preferences for undo.
+    RestoreBackup {
+        path: String,
+        expected: String,
+        host: serde_json::Value,
+    },
+
     /// Writes a playlist to an M3U/M3U8 file, replacing an existing file. It cannot be
     /// undone: not recorded as an action, but an audit entry (`file_write`) lists it in
     /// `Actions` when it replaced a file, and whenever an agent wrote one.
@@ -456,6 +475,68 @@ pub enum Command {
         #[schemars(with = "Nullable<u64>")]
         duration_ms: Option<u64>,
     },
+    /// Sets the user's automatic loudness policy.
+    SetLoudnessPolicy { policy: LoudnessPolicy },
+    /// Reports host power and thermal conditions.
+    SetDeviceConditions {
+        power: DevicePower,
+        thermal: DeviceThermal,
+    },
+    /// Adds tracks to the persistent manual measurement lane.
+    EnqueueLoudness { scope: LoudnessScope },
+    /// Pauses the manual measurement lane until resumed.
+    PauseLoudness,
+    /// Resumes the manual lane and overrides active system pause conditions until they clear.
+    ResumeLoudness,
+    /// Removes all manual queue entries while keeping saved track measurements and checkpoints.
+    ClearLoudnessQueue,
+    /// Moves distinct entries, in their current queue order, immediately after the
+    /// current entry. Ignores the anchor if listed. Missing entries reject the whole
+    /// edit with `entry_not_found`. Does not change the shuffled play order.
+    MoveAfterCurrent {
+        entries: Vec<EntryId>,
+        /// A stale queue revision gives `queue_conflict`.
+        expected_revision: QueueRevision,
+        /// A different current entry gives `entry_not_current`; no current queue
+        /// entry gives `nothing_playing`.
+        expected_current: EntryId,
+    },
+    /// Save explicit consent for provider requests and the metered policy. Both default off.
+    SetMetadataNetwork { enabled: bool, allow_metered: bool },
+    /// Enable or disable an individual provider independently of global consent.
+    SetMetadataProvider { provider: String, enabled: bool },
+    /// Save a user-provided TheAudioDB credential in private metadata preferences. UI only.
+    SetTheaudiodbKey { key: MetadataApiKey },
+    /// Remove the saved TheAudioDB credential and reset its last check. UI only.
+    ClearTheaudiodbKey,
+    /// The user has seen that their former artist picture source was replaced. UI only.
+    DismissArtistSourceNotice,
+    /// Report host connectivity for this session. Only Ui and System may report it.
+    SetMetadataNetworkState { state: MetadataNetworkState },
+    /// Set delay in milliseconds (−10000 to 10000). Positive shifts later. Null track selects the global default, null delay resets.
+    SetLyricsOffset {
+        #[serde(deserialize_with = "nullable")]
+        #[schemars(with = "Nullable<TrackId>")]
+        track: Option<TrackId>,
+        #[serde(deserialize_with = "nullable")]
+        #[schemars(with = "Nullable<i32>")]
+        delay_ms: Option<i32>,
+    },
+    /// Ensure a result or explicitly search for alternatives. A search always requires confirmation.
+    LookupMetadata {
+        target: MetadataTarget,
+        action: MetadataAction,
+    },
+    /// Choose auto, never or a candidate from the current revision. Candidate IDs expire after ten minutes.
+    SetMetadataChoice {
+        target: MetadataTarget,
+        expected_revision: String,
+        choice: MetadataChoice,
+    },
+    /// Cancel one pending or active metadata job, leaving other job kinds unchanged.
+    CancelMetadata { job: JobId },
+    /// Cancel pending lookups and remove online data. Keep choices, preferences, delays and service cooldowns.
+    ClearMetadataCache,
     /// Decode-only fallback for a command this build does not know; never send it. Core
     /// answers an unknown command with `unsupported` / `unknown_command`.
     #[serde(other)]
@@ -535,16 +616,16 @@ pub enum PlayContext {
         key: String,
     },
     /// These tracks (all must exist: `not_found` with `details.missing`).
-    Tracks {
-        tracks: Vec<TrackId>,
-    },
+    Tracks { tracks: Vec<TrackId> },
+    /// Matching tracks in quick-search relevance order, as of when playback starts.
     Search {
         text: String,
+        /// Track fields to match. Omit for `all`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields: Option<SearchFields>,
     },
     /// The tracks matching a query, in its order, as of when playback starts.
-    Query {
-        query: TrackQuery,
-    },
+    Query { query: TrackQuery },
     /// A playlist's available tracks, copied into the queue: later edits to the playlist
     /// do not change the queue.
     Playlist {

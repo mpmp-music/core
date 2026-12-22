@@ -1,0 +1,8 @@
+{
+  "type": "err",
+  "error": {
+    "kind": "not_found",
+    "code": "artist_not_found",
+    "message": "artist_not_found"
+  }
+}

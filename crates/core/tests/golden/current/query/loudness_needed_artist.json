@@ -1,0 +1,16 @@
+{
+  "type": "loudness_needed",
+  "list": {
+    "type": "context",
+    "context": {
+      "type": "query",
+      "query": {
+        "filter": {
+          "type": "artist_person",
+          "name": "Miren Dalen"
+        },
+        "sort": []
+      }
+    }
+  }
+}

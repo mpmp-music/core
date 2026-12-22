@@ -1,0 +1,29 @@
+{
+  "type": "loudness_status",
+  "measured": 0,
+  "tagged": 0,
+  "partial": 0,
+  "pending": 0,
+  "batch_pending": 0,
+  "outside_queue": 0,
+  "failed": 1,
+  "failures": [
+    {
+      "track": 42,
+      "code": "decode_error",
+      "detail": null,
+      "failed_at_ms": null,
+      "retrying": true
+    }
+  ],
+  "manual": {
+    "state": "running",
+    "reason": null,
+    "deferred": 0,
+    "remaining": 1,
+    "done": 0,
+    "total": 1,
+    "current_track": 42,
+    "fraction": null
+  }
+}

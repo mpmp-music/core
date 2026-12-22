@@ -186,15 +186,24 @@ impl<T> Done<T> {
 }
 
 /// An object an action changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ActionTarget {
     /// A track's rating or loved flag.
-    Track { id: TrackId },
+    Track {
+        id: TrackId,
+    },
     /// A playlist (its contents, or whether it is in the trash).
-    Playlist { id: PlaylistId },
+    Playlist {
+        id: PlaylistId,
+    },
     /// A library root folder.
-    Root { id: RootId },
+    Root {
+        id: RootId,
+    },
+    Album {
+        key: String,
+    },
 }
 
 /// One file of a tag edit's inverse: the values to write back for each key the edit
@@ -272,6 +281,8 @@ pub struct UndoEffect {
     /// Roots that were removed or restored. A restored root's tracks become available
     /// again with the next scan.
     pub roots: Vec<RootId>,
+    #[serde(default)]
+    pub albums: bool,
 }
 
 #[cfg(all(test, feature = "desktop-fs"))]

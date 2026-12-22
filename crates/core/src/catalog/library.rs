@@ -95,7 +95,14 @@ fn scan_scoped(
     std::thread::Builder::new()
         .name("scan-wait".into())
         .spawn(move || {
-            let outcome = match handle.wait() {
+            let (result, tracks) = handle.wait_with_track_changes();
+            if !tracks.is_empty() {
+                events(ScanEvent::TracksChanged {
+                    scan,
+                    tracks: contract_ids(tracks),
+                });
+            }
+            let outcome = match result {
                 Ok(report) if report.cancelled => JobOutcome::Cancelled,
                 Ok(report) => {
                     events(ScanEvent::Diagnostics {

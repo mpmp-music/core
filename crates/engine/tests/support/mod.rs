@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use mpmp_engine::output::{SampleType, StreamFormat};
@@ -47,6 +47,9 @@ pub struct Harness {
     /// stream). A real device plays from a ring that is well ahead of it; tests that
     /// depend on the renderer seeing what comes next raise this.
     pub min_buffered: u64,
+    /// One-shot barrier after checking events and finding no renderable chunk.
+    pub before_wait: Option<Box<dyn FnOnce()>>,
+    replacement: Option<EntryId>,
 }
 
 impl Harness {
@@ -66,6 +69,8 @@ impl Harness {
             format,
             seen: Vec::new(),
             min_buffered: CHUNK as u64,
+            before_wait: None,
+            replacement: None,
         }
     }
 
@@ -73,22 +78,37 @@ impl Harness {
         usize::from(self.format.channels)
     }
 
-    /// Waits until a full chunk is buffered (or the stream has ended), so that rendering
-    /// never underruns.
-    fn wait_for_data(&self) {
-        assert!(
-            wait_until(TIMEOUT, || {
-                let status = self.engine.buffer_status().unwrap();
-                status.buffered_frames >= self.min_buffered || status.end_of_stream
-            }),
-            "decode thread stalled: {:?}",
-            self.engine.buffer_status()
+    pub fn send_replacement(&mut self, track: TrackRef) {
+        self.replacement = Some(track.entry);
+        self.engine.set_next(Some(track));
+    }
+
+    fn ready(&self) -> bool {
+        let status = self.engine.buffer_status().unwrap();
+        status.buffered_frames >= self.min_buffered || status.end_of_stream
+    }
+
+    #[track_caller]
+    fn timed_out(&self, waiting_for: &str) -> ! {
+        let unread: Vec<_> = self.events.try_iter().collect();
+        panic!(
+            "waiting for {waiting_for}, min_buffered={}, status={:?}, seen={:?}, unread={unread:?}, replacement_sent={:?}",
+            self.min_buffered,
+            self.engine.buffer_status(),
+            self.seen,
+            self.replacement
         );
     }
 
     /// Renders one chunk and returns only its content frames (as f32), in order.
     pub fn render(&mut self) -> Vec<f32> {
-        self.wait_for_data();
+        if !wait_until(TIMEOUT, || self.ready()) {
+            self.timed_out("buffered audio or EOS");
+        }
+        self.render_ready()
+    }
+
+    fn render_ready(&self) -> Vec<f32> {
         let before = self.engine.buffer_status().unwrap().played_frames;
         let samples: Vec<f32> = match self.format.sample_type {
             SampleType::F32 => self.output.render_f32(CHUNK),
@@ -143,11 +163,18 @@ impl Harness {
                 match event {
                     EngineEvent::TrackStarted { entry, .. } => {
                         let at = tracks.iter().position(|t| t.entry == entry).unwrap();
-                        if at > 0 {
-                            self.engine.set_next(tracks.get(at + 1).cloned());
+                        if at > 0
+                            && let Some(next) = tracks.get(at + 1)
+                        {
+                            self.engine.set_next(Some(next.clone()));
                         }
                     }
-                    EngineEvent::EndOfQueue { .. } => {
+                    EngineEvent::EndOfQueue { entry } => {
+                        // This standalone harness uses unique entry ids. A short
+                        // prefix may have drained before the next start was read.
+                        if entry != tracks.last().unwrap().entry {
+                            continue;
+                        }
                         if !allow_underruns {
                             assert_eq!(self.engine.buffer_status().unwrap().underruns, 0);
                         }
@@ -189,7 +216,9 @@ impl Harness {
                     {
                         return out;
                     }
-                    assert!(std::time::Instant::now() < deadline, "no EndOfQueue");
+                    if Instant::now() >= deadline {
+                        self.timed_out("EndOfQueue");
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
@@ -197,17 +226,28 @@ impl Harness {
     }
 
     /// Waits for an event matching `pred`, rendering meanwhile.
-    pub fn render_until(&mut self, mut pred: impl FnMut(&EngineEvent) -> bool) -> Vec<f32> {
+    pub fn render_until(
+        &mut self,
+        waiting_for: &str,
+        mut pred: impl FnMut(&EngineEvent) -> bool,
+    ) -> Vec<f32> {
         let mut out = Vec::new();
-        for _ in 0..100_000 {
-            out.extend(self.render());
-            // Events are emitted once the frames are "heard"; give the clock a moment.
-            std::thread::sleep(Duration::from_millis(1));
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            // Read readiness first so an EOS published after a failure cannot
+            // make us render the tail before noticing the failure.
+            let ready = self.ready();
             if self.drain_events().iter().any(&mut pred) {
                 return out;
             }
+            if ready {
+                out.extend(self.render_ready());
+            } else if let Some(hook) = self.before_wait.take() {
+                hook();
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        panic!("event never arrived; seen: {:?}", self.seen);
+        self.timed_out(waiting_for)
     }
 }
 

@@ -10,7 +10,7 @@
 
 pub(crate) mod diagnostics;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use std::io::Read;
 
@@ -18,7 +18,7 @@ use std::panic::{self, AssertUnwindSafe};
 
 use std::path::{Component, Path, PathBuf};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -44,7 +44,7 @@ use crate::handle::Inner;
 
 use crate::tags::encoding::encoding_for_label;
 
-use crate::tags::read::{TagError, TrackMeta, read_track};
+use crate::tags::read::{TagError, TrackMeta};
 
 use crate::types::{
     Root, RootId, SCAN_ERROR_LIMIT, ScanError, ScanErrorCode, ScanId, ScanProgress, ScanReport,
@@ -84,6 +84,7 @@ pub struct ScanHandle {
     id: ScanId,
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<Result<ScanReport>>,
+    changed_tracks: Arc<Mutex<BTreeSet<TrackId>>>,
 }
 
 impl ScanHandle {
@@ -92,7 +93,8 @@ impl ScanHandle {
         self.id
     }
 
-    /// Asks the scan to stop after the current file, including any coalesced passes. Rows
+    /// Asks the scan to stop, including any coalesced passes. In-flight synchronous
+    /// storage calls drain before the scan returns. Rows
     /// written so far stay; files are not marked unavailable by a cancelled scan.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -109,6 +111,23 @@ impl ScanHandle {
     /// database failures, a stopped writer or a panic ([`LibraryError::ScanPanicked`]).
     pub fn wait(self) -> Result<ScanReport> {
         self.thread.join().map_err(|_| LibraryError::ScanPanicked)?
+    }
+
+    /// Waits and returns existing track rows changed by committed scan batches,
+    /// including commits made before a cancellation or error.
+    pub fn wait_with_track_changes(self) -> (Result<ScanReport>, Vec<TrackId>) {
+        let report = self
+            .thread
+            .join()
+            .map_err(|_| LibraryError::ScanPanicked)
+            .and_then(|r| r);
+        let tracks = std::mem::take(
+            &mut *self
+                .changed_tracks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        (report, tracks.into_iter().collect())
     }
 }
 
@@ -165,6 +184,7 @@ impl ScanScope {
 pub(crate) struct ScanState {
     /// The running scan.
     running: Option<ScanId>,
+    cancel: Option<Arc<AtomicBool>>,
     rerun: bool,
     /// Requests coalesced into the running scan.
     coalesced: u32,
@@ -174,11 +194,21 @@ pub(crate) struct ScanState {
 }
 
 impl ScanState {
+    pub(crate) fn busy(&self) -> bool {
+        self.running.is_some()
+    }
     /// Marks the scan finished (the id counter stays).
     fn finish(&mut self) {
         self.running = None;
+        self.cancel = None;
         self.rerun = false;
         self.coalesced = 0;
+    }
+
+    pub(crate) fn cancel(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| !flag.swap(true, Ordering::Relaxed))
     }
 }
 
@@ -224,6 +254,7 @@ fn start_scope(
     scope: ScanScope,
     progress: impl Fn(ScanProgress) + Send + 'static,
 ) -> Result<ScanStart> {
+    let cancel = Arc::new(AtomicBool::new(false));
     let id = {
         let mut state = inner.scan_state.lock().unwrap_or_else(|e| e.into_inner());
         inner.check_open()?;
@@ -240,12 +271,14 @@ fn start_scope(
         state.last_id += 1;
         let id = ScanId(state.last_id);
         state.running = Some(id);
+        state.cancel = Some(cancel.clone());
         state.scope = ScanScope::default();
         id
     };
-    let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let thread_inner = inner.clone();
+    let changed_tracks = Arc::new(Mutex::new(BTreeSet::new()));
+    let scan_changes = Arc::clone(&changed_tracks);
     let spawned = spawn_scan_thread(&inner, move || {
         let inner = thread_inner;
         let mut claim = ScanClaim {
@@ -258,7 +291,9 @@ fn start_scope(
             report: Box::new(progress),
             progress: ScanProgress::default(),
             first_errors: Vec::new(),
+            changed_tracks: &scan_changes,
             diagnostics: crate::ScanDiagnostics::default(),
+            timing: ScanTiming::default(),
             audio_paths: HashMap::new(),
             observed: Arc::default(),
             passes: 0,
@@ -272,7 +307,12 @@ fn start_scope(
         scanner.run(id, &mut claim)
     });
     match spawned {
-        Ok(thread) => Ok(ScanStart::Started(ScanHandle { id, cancel, thread })),
+        Ok(thread) => Ok(ScanStart::Started(ScanHandle {
+            id,
+            cancel,
+            thread,
+            changed_tracks,
+        })),
         Err(err) => {
             inner
                 .scan_state
@@ -293,6 +333,11 @@ fn spawn_scan_thread(
         return Err(std::io::Error::other("injected spawn failure"));
     }
     let _ = inner;
+    #[cfg(all(test, feature = "desktop-fs"))]
+    let body = {
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        move || tracing::dispatcher::with_default(&dispatch, body)
+    };
     std::thread::Builder::new()
         .name("library-scan".into())
         .spawn(body)
@@ -393,14 +438,18 @@ use self::scanner::audio_error_code;
 #[cfg(all(test, feature = "desktop-fs"))]
 use self::scanner::diagnostic;
 use self::scanner::missing_diagnostic;
-use self::scanner::read_audio;
+
+mod timing;
+use self::timing::{ScanTiming, measure, open_regular};
+
+mod audio;
 
 mod walk;
 
 mod cue_plan;
 use self::cue_plan::usable_cuts;
 
-pub(crate) use self::cue_plan::SupplementStamp;
+pub(crate) use self::cue_plan::{ProviderSheets, SupplementStamp};
 use self::scanner::Scanner;
 #[cfg(all(test, feature = "desktop-fs"))]
 use self::walk::WalkCompleteness;

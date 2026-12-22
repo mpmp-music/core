@@ -1,0 +1,32 @@
+{
+  "request_id": 126,
+  "result": {
+    "type": "ok",
+    "backup": {
+      "version": 1,
+      "created_at": 1700000000000,
+      "counts": {
+        "tracks": 1
+      },
+      "matched": 0,
+      "unmatched": 1,
+      "skipped_plays": 2,
+      "skipped_choices": 0,
+      "matched_loudness": 0,
+      "token": null,
+      "safety_id": "copy",
+      "host": {},
+      "missing": [
+        {
+          "title": "Song",
+          "artist": "Artist",
+          "relative_path": "song.flac"
+        }
+      ],
+      "skipped_playlists": [],
+      "warnings": {}
+    },
+    "changed": true,
+    "queue_revision": 1792500000012
+  }
+}

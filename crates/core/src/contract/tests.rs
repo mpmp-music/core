@@ -61,6 +61,20 @@ fn commands_and_events_have_readable_json() {
 }
 
 #[test]
+fn unknown_gain_data_preserves_the_enclosing_track_row() {
+    let mut result: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/golden/current/query_result/track_rows_loudness_failed.json"
+    ))
+    .unwrap();
+    result["tracks"][0]["gain_data"] = json!("future_gain");
+    let QueryResult::TrackRows { tracks } = serde_json::from_value(result).unwrap() else {
+        panic!()
+    };
+    assert_eq!(tracks[0].id, TrackId(1201));
+    assert_eq!(tracks[0].gain_data, GainData::Unknown);
+}
+
+#[test]
 fn unknown_variants_decode_at_every_level() {
     let event: Event = serde_json::from_str(r#"{"type":"lyrics_changed","line":3}"#).unwrap();
     assert_eq!(event, Event::Unknown);
@@ -612,7 +626,21 @@ fn schema_documents_every_command_and_query_for_agents() {
                     .get("enum")
                     .and_then(|e| e.as_array())
                     .is_some_and(|e| e.contains(&json!("unknown")));
-                assert!(!listed, "{path}: `unknown` listed without a description");
+                if path == ".$defs.LyricsScript" {
+                    // This is a real classification for lyrics without identifiable script.
+                    assert!(listed);
+                    assert!(
+                        value["description"]
+                            .as_str()
+                            .unwrap()
+                            .contains("unclassified")
+                    );
+                } else if path == ".$defs.MetadataKeyCheck" {
+                    assert!(listed);
+                    assert!(value["description"].as_str().unwrap().contains("unchecked"));
+                } else {
+                    assert!(!listed, "{path}: `unknown` listed without a description");
+                }
                 let is_unknown = map.get("const") == Some(&json!("unknown"))
                     || variant_tag(value) == Some("unknown");
                 if is_unknown {
@@ -707,12 +735,19 @@ fn schema_command_metadata_matches_the_table() {
         assert_eq!(variant["x-risk"], ext["x-risk"], "{name}");
         assert_eq!(variant["x-origins"], ext["x-origins"], "{name}");
         assert_eq!(variant["x-class"], ext["x-class"], "{name}");
-        // Permission-management commands and explicit recovery resolution are UI-only;
+        // Permission management, backup and explicit recovery resolution are UI-only.
         // recovery remains file_write even though it cannot be granted to agents.
         assert_ne!(spec.class, OperationClass::Unknown, "{name}");
         assert_eq!(
             spec.ui_only,
-            spec.class == OperationClass::Permissions || spec.name == "resolve_cover_recovery",
+            spec.class == OperationClass::Permissions
+                || matches!(
+                    spec.name,
+                    "resolve_cover_recovery"
+                        | "export_backup"
+                        | "inspect_backup"
+                        | "restore_backup"
+                ),
             "{name}"
         );
         for origin in origin_kinds() {
@@ -757,6 +792,8 @@ fn sample_snapshot() -> Snapshot {
                 output_device_id: None,
                 backend: Some(crate::contract::OutputBackend::Cpal),
                 sample_integrity: Some(crate::contract::SampleIntegrity::Unverified),
+                source: None,
+                output_latency: None,
                 codec: "flac".into(),
                 lossless: true,
                 source_rate: 44_100,

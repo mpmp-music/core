@@ -14,7 +14,11 @@ use std::{
     fs::{File, Metadata},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// A local path supplied by a backend; construction alone performs no validation.
@@ -78,6 +82,8 @@ pub enum Operation {
     TagWrite,
     /// Resolving a provider-specific permission location.
     ProviderLocation,
+    /// A stable document size and modification time.
+    FileStamp,
 }
 
 /// A storage failure, preserving the backend I/O error when available.
@@ -131,9 +137,274 @@ pub struct WriteCapabilities {
     pub legacy_tag_write: bool,
 }
 
+/// A file observed in a provider's directory listing.
+#[derive(Debug)]
+pub struct ScanFile {
+    /// Stable root-relative key, independent of the display name when possible.
+    pub key: String,
+    /// Current root-relative display path, with `/` separators.
+    pub display_path: String,
+    /// Provider-reported length, when known.
+    pub size: Option<u64>,
+    /// Provider-reported modification time in Unix milliseconds, when known.
+    pub modified_ms: Option<i64>,
+}
+
+/// A fresh file version as seen by the storage backend.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    /// File size in bytes.
+    pub size: u64,
+    /// The modification time in the same units as a library scan.
+    pub modified_ms: i64,
+    /// Backend location, used to detect a retargeted local path during analysis.
+    location: PathBuf,
+    local_modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    /// A provider document stamp from the same metadata used in its listing.
+    pub fn provider(location: PathBuf, size: u64, modified_ms: i64) -> Self {
+        Self {
+            size,
+            modified_ms,
+            location,
+            local_modified: None,
+        }
+    }
+
+    /// A local file stamp, retaining submillisecond precision for in-flight checks.
+    /// A failed path or metadata lookup leaves the file unavailable at that location.
+    pub fn local(path: &Path) -> StorageResult<Self> {
+        let unavailable = |error| io::Error::new(io::ErrorKind::NotFound, error);
+        let location = std::fs::canonicalize(path).map_err(unavailable)?;
+        let metadata = std::fs::metadata(&location).map_err(unavailable)?;
+        if !metadata.is_file() {
+            return Err(StorageError::NotRegular);
+        }
+        let modified = metadata.modified()?;
+        let modified_ms = modified
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        Ok(Self {
+            size: metadata.len(),
+            modified_ms,
+            location,
+            local_modified: Some(modified),
+        })
+    }
+}
+
+/// An observation from a provider walk. Checkpoints let the caller stop between queries.
+#[derive(Debug)]
+pub enum ScanEntry {
+    /// Check for cancellation or release before further provider access.
+    Checkpoint,
+    /// A regular document, including possible sidecars.
+    File(ScanFile),
+    /// Part of the root could not be observed. Its absence cannot be inferred.
+    Unreadable {
+        /// Relative display path of the failed directory.
+        display_path: String,
+        /// Provider failure.
+        error: io::Error,
+    },
+}
+
+/// Display names and readable locations for a provider document's sidecars.
+#[derive(Debug, Clone, Default)]
+pub struct SiblingFiles {
+    /// Name of the original document, if known.
+    pub document_name: Option<String>,
+    /// Other files in that directory, as `(name, backend path)` pairs.
+    pub files: Vec<(String, PathBuf)>,
+}
+
+/// Cancellation and short-lived provider evidence for one lyrics lookup.
+/// No provider I/O runs under this lock, including at the commit boundary.
+#[derive(Clone, Default)]
+pub struct LyricsCheck {
+    cancelled: Arc<AtomicBool>,
+    evidence: Arc<Mutex<LyricsEvidence>>,
+}
+
+#[derive(Default)]
+struct LyricsEvidence {
+    tree: Option<Arc<AtomicBool>>,
+    listing: Option<(Arc<AtomicBool>, Instant)>,
+    absent: Option<Instant>,
+}
+
+impl LyricsEvidence {
+    fn current(&self) -> bool {
+        self.tree.as_ref().is_none_or(|v| v.load(Ordering::Acquire))
+            && self
+                .listing
+                .as_ref()
+                .is_none_or(|(v, until)| v.load(Ordering::Acquire) && Instant::now() < *until)
+    }
+}
+
+impl LyricsCheck {
+    /// Stop the lookup, including outstanding opens and enumeration.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Check the grant, scan generation, observation and its original deadline.
+    pub fn current(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && self.evidence.lock().unwrap().current()
+    }
+
+    /// Tie both direct probes and folder checks to a tree generation.
+    pub fn bind_tree(&self, generation: &Arc<AtomicBool>) -> bool {
+        let mut state = self.evidence.lock().unwrap();
+        Arc::ptr_eq(
+            state.tree.get_or_insert_with(|| generation.clone()),
+            generation,
+        ) && state.current()
+    }
+
+    /// Invalidate this generation on a grant change from the host.
+    pub fn invalidate_tree(&self) {
+        if let Some(tree) = &self.evidence.lock().unwrap().tree {
+            tree.store(false, Ordering::Release);
+        }
+    }
+
+    /// True for a repeat check on this exact observation.
+    pub fn observes(&self, valid: &Arc<AtomicBool>) -> bool {
+        self.evidence
+            .lock()
+            .unwrap()
+            .listing
+            .as_ref()
+            .is_some_and(|(v, _)| Arc::ptr_eq(v, valid))
+    }
+
+    /// Bind an adopted folder without extending its expiry.
+    pub fn observe(&self, valid: &Arc<AtomicBool>, until: Instant) -> bool {
+        let mut state = self.evidence.lock().unwrap();
+        let (bound, _) = state.listing.get_or_insert_with(|| (valid.clone(), until));
+        Arc::ptr_eq(bound, valid) && state.current()
+    }
+
+    /// Called only after the audio, sidecars and embedded tags all checked out.
+    pub fn confirmed_absent(&self, now: Instant) {
+        self.evidence.lock().unwrap().absent = Some(now);
+    }
+
+    /// Only providers with explicit generation invalidation may skip a probe.
+    pub fn fresh(&self, now: Instant) -> bool {
+        let state = self.evidence.lock().unwrap();
+        !self.cancelled.load(Ordering::Acquire)
+            && state.tree.is_some()
+            && state.current()
+            && state
+                .absent
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(3))
+    }
+
+    /// Start a new verification between requests if the tree or listing expired.
+    /// A change notification on a live listing cancels the existing job.
+    pub fn renew_if_stale(&self) {
+        let mut state = self.evidence.lock().unwrap();
+        if state
+            .tree
+            .as_ref()
+            .is_some_and(|v| !v.load(Ordering::Acquire))
+            || state
+                .listing
+                .as_ref()
+                .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            *state = LyricsEvidence::default();
+        }
+    }
+}
+
 /// Resolves local paths and identities for library file access.
 /// Fallible operations preserve backend errors; boolean probes are conservative.
 pub trait LibraryStorage: Send + Sync + 'static {
+    /// Portable display names only. Provider document IDs are local to the grant.
+    fn backup_folder_name(&self, root: &str) -> String {
+        Path::new(root)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+    /// Relative display path from the scan index, or empty when the index is missing.
+    fn backup_relative_path(&self, _root: &str, key: &str) -> String {
+        key.to_owned()
+    }
+
+    /// Currently confirmed read grants, without contacting document providers.
+    /// A failed check confirms no roots. Local storage has no grant gate.
+    fn granted_roots(&self) -> Option<std::collections::HashSet<PathBuf>> {
+        None
+    }
+
+    /// Maximum simultaneous audio opens and tag reads during a library scan.
+    /// Backends can return one to read serially.
+    // TODO: expose a user-configurable scan worker override once desktop/mobile settings need it.
+    fn scan_workers(&self) -> std::num::NonZeroUsize {
+        std::thread::available_parallelism()
+            .unwrap_or(std::num::NonZeroUsize::MIN)
+            .min(std::num::NonZeroUsize::new(4).unwrap())
+    }
+
+    /// Tests whether the location can be registered as a root directory.
+    fn is_directory(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+    /// Walks a provider root. `None` selects the normal local walk. A top-level
+    /// `PermissionDenied` means the provider confirmed the root grant was lost.
+    /// Other failures must leave previous library observations intact.
+    fn walk_files(
+        &self,
+        _root: &Path,
+        _visit: &mut dyn FnMut(ScanEntry) -> io::Result<()>,
+    ) -> Option<io::Result<()>> {
+        None
+    }
+    /// Resolves a provider file to its playable URI. `None` selects the local file URI.
+    fn media_uri(&self, _path: &Path) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+    /// Reads the current version of a file at a backend path.
+    fn file_stamp(&self, path: &Path) -> StorageResult<FileStamp> {
+        FileStamp::local(path)
+    }
+    /// Identifies the root whose lease must cover opening a provider URI.
+    fn owns_media_uri(&self, _root: &Path, _uri: &str) -> bool {
+        false
+    }
+    /// Files beside a provider document, by display name and backend path.
+    /// `None` selects local directory enumeration.
+    fn sibling_files(&self, _path: &Path) -> io::Result<Option<SiblingFiles>> {
+        Ok(None)
+    }
+    /// Display may use sidecars discovered since the last scan.
+    fn lyrics_sibling_files(&self, path: &Path) -> io::Result<Option<SiblingFiles>> {
+        self.sibling_files(path)
+    }
+    /// Online fallback needs positive evidence of absence. A stale or incomplete
+    /// provider listing cannot authorize a request.
+    fn checked_sibling_files(
+        &self,
+        path: &Path,
+        _check: &LyricsCheck,
+    ) -> io::Result<Option<SiblingFiles>> {
+        self.sibling_files(path)
+    }
+    /// Discard temporary observations when a root is released or restored.
+    fn invalidate_lyrics(&self, _root: &Path) {}
+
+    /// Whether the library may export playlists using local filesystem paths.
+    fn allows_local_exports(&self) -> bool {
+        true
+    }
     /// Returns an existing path in canonical, non-verbatim form, or its resolution error.
     fn canonical(&self, path: &Path) -> io::Result<LocalPath>;
     /// Removes recognized Windows verbatim drive/UNC prefixes without I/O.
@@ -156,6 +427,10 @@ pub trait LibraryStorage: Send + Sync + 'static {
     /// Opens a regular file, refusing non-regular entries. With `checked`, also rechecks
     /// canonical location; reports `LocationChanged`, `NotRegular`, or the I/O error.
     fn open_regular(&self, path: &Path, checked: bool) -> StorageResult<OpenedRegular>;
+    /// Open an audio or sidecar document for a cancellable local lyrics check.
+    fn open_lyrics(&self, path: &Path, _check: &LyricsCheck) -> StorageResult<OpenedRegular> {
+        self.open_regular(path, false)
+    }
     /// Opens the source for tag planning. Backends with mandatory sharing controls
     /// deny writers until the handle is dropped.
     fn open_tag_source(&self, path: &Path, checked: bool) -> StorageResult<OpenedRegular> {

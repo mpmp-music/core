@@ -1,0 +1,11 @@
+{
+  "request_id": 85,
+  "idempotency_key": null,
+  "command": {
+    "type": "enqueue_loudness",
+    "scope": {
+      "type": "album",
+      "album": "silva\u001fnight"
+    }
+  }
+}

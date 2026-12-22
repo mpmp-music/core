@@ -355,3 +355,37 @@ fn a_very_short_track_keeps_its_gain_to_its_last_frame() {
         }
     }
 }
+
+#[test]
+fn regenerated_tail_keeps_the_drained_tracks_gain() {
+    let a = support::write_wav("drain-a.wav", 44_100, 2, 16, &vec![8192; 2 * 2205]);
+    let b = support::write_wav("drain-b.wav", 44_100, 2, 16, &vec![8192; 2 * 4410]);
+    let mut h = Harness::new(format(48_000, 2, SampleType::F32));
+    h.engine.play(track(1, &a.0)).unwrap();
+    h.engine.set_next(Some(track(2, &b.0).with_gain(0.5)));
+    // A and B have both drained into the ring when observing A prunes gains.
+    assert!(mpmp_engine::wait_until(support::TIMEOUT, || {
+        let s = h.engine.buffer_status().unwrap();
+        s.end_of_stream && s.buffered_frames >= 7200
+    }));
+    let mut out = h.output.render_f32(3000);
+    for id in [1, 2] {
+        let event = h.events.recv_timeout(support::TIMEOUT).unwrap();
+        assert!(matches!(event, EngineEvent::TrackStarted {entry, ..} if entry == EntryId(id)));
+    }
+    // C arrives before the zero-padded tail, forcing B's last frames to be rebuilt.
+    h.engine.set_next(Some(track(3, &a.0).with_gain(0.5)));
+    assert!(mpmp_engine::wait_until(support::TIMEOUT, || {
+        let s = h.engine.buffer_status().unwrap();
+        s.end_of_stream && s.buffered_frames > 6600
+    }));
+    out.extend(h.play_to_end());
+    assert_eq!(out.len(), 9600 * 2);
+    for f in 3000..7180 {
+        assert!(
+            (out[2 * f] - 0.125).abs() < 0.002,
+            "B frame {f}: {}",
+            out[2 * f]
+        );
+    }
+}

@@ -2,11 +2,11 @@
 
 # Storage boundaries and platform backends
 
-`mpmp-storage` defines the file, database space, and durable replacement interfaces needed by the library, independent of platform directory policy. It currently uses local `Path` and `std::fs::File` and has no general provider or URI storage backend.
+`mpmp-storage` defines the file, database space, and durable replacement interfaces needed by the library, independent of platform directory policy. Locations are passed as `Path` and opened files as `std::fs::File`. A backend without file paths can put its own opaque location in the `Path`, as the [Android backend](#android-backend) does.
 
 | Interface | Current responsibilities |
 |---|---|
-| LibraryStorage | Canonical and comparable paths, case sensitivity probes, directory overlap, checked opening of regular files, identity, and write capability |
+| LibraryStorage | Canonical and comparable paths, case sensitivity probes, directory overlap, checked opening of regular files, identity, write capability, and the number of files a scan reads at once (up to four by default, limited by the CPU count, and six in the Android backend) |
 | DatabaseStorage | Available space for the current user under an existing parent directory |
 | DurableReplace | `supported`, `begin`, and `resume` for replacement transactions |
 | ReplacementTransaction | Opening sources, attributes, registering backups, publishing, syncing, sealing, verification, filling a missing target, and rollback |
@@ -22,7 +22,9 @@ Migration from the old default directory keeps the original and proceeds through
 
 ## Database identity and one-time relabel
 
-Published schema **1** has `user_version=1` and `application_id=0x4D504D50` (`MPMP`). New libraries use `crates/library/src/db/schema/v1.sql`. The SHA-256 of the ordered public SQLite DDL objects is `a0c2e40b19c08cb291dc067e723e1a5bbc82ae09e068a9aaccc95bcfa3438a26`. Opening a published library checks the fingerprint and SQLite integrity. Empty unmarked databases can be initialized. Unknown identities and populated unmarked version-zero databases are refused.
+Published schema **1** has `user_version=1` and `application_id=0x4D504D50` (`MPMP`). Its DDL is `crates/library/src/db/schema/v1.sql`. The SHA-256 of the ordered public SQLite DDL objects is `a0c2e40b19c08cb291dc067e723e1a5bbc82ae09e068a9aaccc95bcfa3438a26`. Opening a published library checks the fingerprint and SQLite integrity. Empty unmarked databases can be initialized. Unknown identities and populated unmarked version-zero databases are refused.
+
+Published schema **2** upgrades schema 1 in a single SQLite transaction. It backfills binary sort keys from stored names, builds indexes and marks existing rows for a tag reread. Unchanged audio files are read on the next scan to collect their sort and work tags. Existing file versions, loudness measurements and waveform statistics are preserved. Missing and offline files stay pending until they can be read. Development v13 still uses its verified relabel to schema 1 first.
 
 The only development transition accepts an unmarked v13 library with the exact baseline DDL, automatic indexes, and valid person identities. The relabel requires exclusive access, a space check, and a durable pre-reset backup in `migration-backups/`. SQLite `VACUUM INTO` creates the backup. Integrity, schema, and logical contents are checked before it is published. The original changes only `application_id` and `user_version` in one transaction. The process rechecks the original's identity and logical data after commit and leaves a durable receipt for the trusted Diagnostics notice. The notice includes the verified backup path. If verification fails after commit, retain the backup and inspect the reported header state before assuming the transaction rolled back.
 
@@ -36,7 +38,13 @@ SQLite connections install a five-second busy timeout before database work. The 
 
 For an orderly stop, `CoreHandle::shutdown_with_result` waits for active jobs and the final state save, then closes the catalog. The library seals admission to file jobs and waits for registered jobs to settle. It closes pooled readers, drains queued writes, runs a checked `PRAGMA wal_checkpoint(TRUNCATE)`, and explicitly closes the writer. With no other SQLite connections holding the database open, successful shutdown leaves `library.db` without `-wal` or `-shm`. A blocked checkpoint or timeout can leave side files needed for recovery. Preserve the matching files and let SQLite recover them on the next open. File-job callbacks can use `request_close()` and return before waiting for the final `close()` result.
 
-Android support is planned in a separate repository. SAF and URI support, persistent grants, a complete library backend, audio focus, media sessions, and background services are unfinished. Android must avoid DesktopLocations and desktop directory defaults even though it is Unix. A future provider adapter must explicitly expose its capabilities and reject unsupported durable replacement. A content URI must stay distinct from a local Path. See the [cover write protocol](media-resources.md).
+## Android backend
+
+[mpmp for Android](https://github.com/mpmp-music/android) brings its own backend, `SafStorage` in its `crates/android`, for folders opened through the Storage Access Framework (SAF). A library root is the tree URI of a folder. A file is that URI followed by a key made from its document ID. `media_uri` turns the two back into the document URI that playback opens. An index in the app's private storage holds the file names and parent folders, which the library needs to find CUE sheets, lyrics and cover images beside a song. `granted_roots` reports the folders the app may still read, and a folder without a grant is not opened.
+
+Access to music files is read-only. `write_capabilities` reports no support and `DurableReplace` refuses to start, so tag and cover editing is unavailable. The database and the caches are ordinary files in the app's private directory. Persistent grants, audio focus, the media session and background playback belong to the app.
+
+The app is built without `desktop-fs`. Android counts as Unix, but it must not use `DesktopLocations` or the desktop directory defaults. Any other backend for a document provider should follow the same rules: report what it can do, reject durable replacement if it cannot guarantee it, and never treat a content URI as a path on disk. See the [cover write protocol](media-resources.md).
 
 ## Test backends
 

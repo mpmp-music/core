@@ -179,6 +179,11 @@ fn report_counts(report: &JobReport) -> Option<JobCounts> {
             skipped_count: count(skipped.len()),
             failed_count: count(failed.len()),
         },
+        JobReport::Metadata {
+            candidate_count, ..
+        } => JobCounts::Metadata {
+            candidate_count: *candidate_count,
+        },
         JobReport::LoudnessScan {
             measured_count,
             album_count,

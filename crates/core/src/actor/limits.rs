@@ -1,8 +1,7 @@
 use super::*;
 
 impl Actor {
-    pub(super) fn playback_limits_info(&self) -> PlaybackLimitsInfo {
-        let now = self.now_ms();
+    pub(super) fn playback_limits_info(&self, now: u64) -> PlaybackLimitsInfo {
         PlaybackLimitsInfo {
             stop_after_current: self
                 .limits
@@ -72,8 +71,31 @@ impl Actor {
         {
             return Ok(false);
         }
+        self.commit_stop_limit(enabled, expected)
+    }
+
+    pub(super) fn commit_stop_limit(
+        &mut self,
+        enabled: bool,
+        expected: Option<EntryId>,
+    ) -> Result<bool, ContractError> {
+        let result = self.try_stop_limit(enabled, expected);
+        if result.is_err() {
+            // Settlement may have consumed the only start of the new current.
+            self.refresh_next();
+        }
+        result
+    }
+
+    fn try_stop_limit(
+        &mut self,
+        enabled: bool,
+        expected: Option<EntryId>,
+    ) -> Result<bool, ContractError> {
         self.settle_rendered_starts();
-        loop {
+        // With refresh suppressed during settlement only the already submitted
+        // successor can cross the boundary. Never spin on a retired cursor.
+        for _ in 0..2 {
             let current = self
                 .playback
                 .playing
@@ -109,7 +131,6 @@ impl Actor {
                     // A successor won the atomic commitment race. Settle that fact,
                     // then either reject expected_entry or capture the new instance.
                     self.settle_rendered_starts();
-                    std::thread::yield_now();
                     continue;
                 }
                 self.playback.pending_next = None;
@@ -121,6 +142,11 @@ impl Actor {
             self.emit_state();
             return Ok(true);
         }
+        Err(ContractError::new(
+            ErrorKind::Conflict,
+            ErrorCode::EntryNotCurrent,
+            "playback changed while setting the limit",
+        ))
     }
 
     fn settle_rendered_starts(&mut self) {

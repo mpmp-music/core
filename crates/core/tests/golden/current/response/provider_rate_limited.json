@@ -1,0 +1,16 @@
+{
+  "request_id": 8,
+  "result": {
+    "type": "err",
+    "error": {
+      "kind": "failed",
+      "code": "provider_rate_limited",
+      "message": "Rate limited",
+      "details": {
+        "provider": "lrclib",
+        "retry_at_ms": 1792540809000,
+        "retryable": true
+      }
+    }
+  }
+}

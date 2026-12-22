@@ -114,6 +114,10 @@ pub(crate) fn rescale(frames: u64, from: u32, to: u32) -> u64 {
 }
 
 pub(crate) struct Timeline {
+    #[cfg(feature = "test-support")]
+    pub submitted: Vec<EntryId>,
+    #[cfg(feature = "test-support")]
+    pub input_offsets: std::collections::HashMap<EntryId, u64>,
     out_rate: u32,
     audible_cursor: u64,
     requested_seek: Option<(u64, EntryId, u64)>,
@@ -135,6 +139,10 @@ impl Timeline {
     pub fn new(out_rate: u32, incoming: Option<Consumer<SegmentReport>>) -> Self {
         Self {
             out_rate,
+            #[cfg(feature = "test-support")]
+            input_offsets: Default::default(),
+            #[cfg(feature = "test-support")]
+            submitted: Vec::new(),
             audible_cursor: 0,
             requested_seek: None,
             applied_seek: None,
@@ -154,6 +162,8 @@ impl Timeline {
 
     pub fn apply_seek(&mut self, token: u64, generation: u32) {
         self.applied_seek = Some((token, generation));
+        #[cfg(feature = "test-support")]
+        self.submitted.clear();
     }
 
     pub fn pending_seek_at(&self, index: u64) -> Option<(EntryId, u64)> {
@@ -183,6 +193,16 @@ impl Timeline {
             self.heard.add(previous.segment.entry, played);
         }
         self.heard.add(report.segment.entry, 0);
+        // Observe actual PCM independently of TRACK_START so the model can
+        // detect a missing flag, including the first segment after a seek.
+        #[cfg(feature = "test-support")]
+        if self
+            .applied_seek
+            .is_none_or(|(_, first)| report.segment.generation >= first)
+            && self.submitted.last() != Some(&report.segment.entry)
+        {
+            self.submitted.push(report.segment.entry);
+        }
         if report.segment.flags & flags::TRACK_START != 0 {
             self.pending_starts.push_back(report);
         }
@@ -254,7 +274,13 @@ impl Timeline {
         let due = self
             .pending_starts
             .partition_point(|r| r.content_index <= index);
-        self.pending_starts.drain(..due)
+        // An applied seek can replay the very same successor instance.
+        // Old reports still count towards heard time, but must never consume
+        // the replay's notification or commit its boundary.
+        let first = self.applied_seek.map_or(0, |(_, generation)| generation);
+        self.pending_starts
+            .drain(..due)
+            .filter(move |r| r.segment.generation >= first)
     }
 
     /// Forgets segments that ended before `index`, keeping the one in play.

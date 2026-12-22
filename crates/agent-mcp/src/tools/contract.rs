@@ -48,7 +48,7 @@ pub(super) async fn contract_query(session: &Session, args: &JsonObject) -> Outc
     if refused_query(&a.query) {
         return Err(ContractError::forbidden(
             ErrorCode::OriginNotAllowed,
-            "the agents and permissions queries are not available to agents",
+            "this private query is not available to agents",
         )
         .with_field("query"));
     }
@@ -59,7 +59,7 @@ pub(super) async fn contract_query(session: &Session, args: &JsonObject) -> Outc
     }
 }
 
-/// The queries that list every agent, grant and the user's folders in them: never handed
+/// Private agent, permission and backup data must never be handed
 /// to the model (docs/design/agent-permissions.md).
 pub(super) fn refused_query(query: &Value) -> bool {
     let named = query
@@ -68,7 +68,10 @@ pub(super) fn refused_query(query: &Value) -> bool {
         .is_some_and(|name| reference::REFUSED_QUERIES.contains(&name));
     let decoded = matches!(
         serde_json::from_value::<Query>(query.clone()),
-        Ok(Query::Agents | Query::Permissions { .. })
+        Ok(Query::Agents
+            | Query::Permissions { .. }
+            | Query::SafetyBackups
+            | Query::PendingRestore)
     );
     named || decoded
 }

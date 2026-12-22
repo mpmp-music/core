@@ -135,6 +135,7 @@ impl AgentHandle {
 }
 
 struct Inner {
+    metadata: Arc<crate::metadata::Shared>,
     open_files: Arc<Mutex<Vec<mpmp_media_io::MediaUri>>>,
     jobs: Arc<Mutex<jobs::JobHistory>>,
     root_access: Arc<root_access::RootAccess>,
@@ -145,8 +146,12 @@ struct Inner {
     permissions: Arc<Mutex<Permissions>>,
     /// Waveforms a query found missing go here, to be computed in the background.
     waveforms: WaveformQueue,
+    loudness_status: crate::loudness_scheduler::ManualStatus,
+    loudness_exclude_tagged: bool,
     epoch: Instant,
+    playback_clock: Arc<dyn mpmp_engine::SuspendClock>,
     stopping: Arc<AtomicBool>,
+    cancel_backup: Arc<AtomicBool>,
     stopped: Receiver<()>,
     shutdown_result: Arc<OnceLock<Result<(), ShutdownError>>>,
     shutdown_stage: Arc<Mutex<ShutdownStage>>,
@@ -160,6 +165,7 @@ impl Drop for Inner {
             .get()
             .copied()
             .unwrap_or_else(|| Instant::now() + CoreHandle::DEFAULT_SHUTDOWN_TIMEOUT);
+        self.cancel_backup.store(true, Ordering::Release);
         let _ = self.tx.send(Msg::Shutdown);
         if self.wait_for_shutdown(Some(deadline)) == Err(ShutdownError::TimedOut) {
             let stage = *self
@@ -242,27 +248,62 @@ impl CoreHandle {
                 ));
             }
         };
+        if let Some(lib) = catalog.metadata_store() {
+            actor::backup::recover(lib, config.state_file.as_deref())?;
+        }
         let (tx, rx) = crossbeam_channel::unbounded();
         let automatic_loudness = config.automatic_loudness_scan.unwrap_or(true);
-        let analysis = Arc::new(loudness_scan::Analysis::new(
+        let loudness_policy = match config.loudness_policy {
+            crate::contract::LoudnessPolicy::Unknown => crate::contract::LoudnessPolicy::default(),
+            policy => policy,
+        };
+        let rates = config.loudness_rates;
+        if [rates.normal, rates.charging]
+            .iter()
+            .any(|r| !r.is_finite() || *r < 1.0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "loudness rates must be finite and at least 1×",
+            ));
+        }
+        let analysis = Arc::new(loudness_scan::Analysis::with_clock(
             config
                 .automatic_loudness_retry
                 .unwrap_or(loudness_scan::RETRY),
+            config
+                .loudness_clock
+                .unwrap_or_else(|| Arc::new(crate::config::SystemLoudnessClock)),
+        ));
+        let warming = Arc::new(AtomicBool::new(
+            automatic_loudness && loudness_policy != crate::contract::LoudnessPolicy::Off,
         ));
         let waveforms = WaveformWorker::start(
             Arc::clone(&resolver),
             Arc::clone(&catalog),
             tx.clone(),
             Arc::clone(&analysis),
-            automatic_loudness,
+            Arc::clone(&warming),
         )?;
         let waveform_queue = waveforms.queue();
-        let loudness = loudness_scan::LoudnessWorker::new(
+        let loudness = crate::loudness_scheduler::LoudnessWorker::new(
             Arc::clone(&resolver),
             Arc::clone(&catalog),
             tx.clone(),
             analysis,
-        );
+            warming,
+            crate::loudness_scheduler::Options {
+                grant_retry: config
+                    .automatic_loudness_retry
+                    .unwrap_or(Duration::from_secs(60)),
+                automatic: automatic_loudness,
+                exclude_tags: config.loudness_exclude_tagged,
+                rates,
+                policy: loudness_policy,
+            },
+        )?;
+        let loudness_exclude_tagged = config.loudness_exclude_tagged;
+        let loudness_status = Arc::clone(&loudness.status);
         let mut engine = Engine::new(backend, resolver, config.engine);
         let playback_clock = match config.playback_clock {
             Some(clock) => clock,
@@ -282,8 +323,12 @@ impl CoreHandle {
         engine.set_playback_deadline(Arc::clone(&playback_deadline));
         let epoch = Instant::now();
         let published = Arc::new(ArcSwap::from_pointee(Published {
-            snapshot: actor::empty_snapshot(catalog.storage_write_capabilities()),
+            snapshot: actor::empty_snapshot(
+                catalog.storage_write_capabilities(),
+                catalog.sort_index_and_works(),
+            ),
             queue: Arc::new(Vec::new()),
+            sleep_deadline: None,
         }));
         let mut problems = Vec::new();
         let permissions = Arc::new(Mutex::new(load_permissions(
@@ -292,11 +337,19 @@ impl CoreHandle {
         )));
         let root_access = Arc::new(root_access::RootAccess::default());
         let jobs = Arc::new(Mutex::new(jobs::JobHistory::default()));
+        let metadata = crate::metadata::Shared::new(config.state_file.as_deref(), &config.metadata);
+        let scheduler = actor::MetadataJobs::new(
+            metadata.clone(),
+            config.metadata,
+            catalog.as_ref(),
+            tx.clone(),
+        )?;
         let actor = Actor::new(
             rx,
             tx.clone(),
             engine,
             Parts {
+                metadata: scheduler,
                 job_history: Arc::clone(&jobs),
                 root_access: Arc::clone(&root_access),
                 catalog: Arc::clone(&catalog),
@@ -314,12 +367,14 @@ impl CoreHandle {
                 problems,
                 waveforms,
                 loudness,
+                loudness_policy,
                 automatic_loudness,
-                playback_clock,
+                playback_clock: Arc::clone(&playback_clock),
                 playback_deadline,
             },
             epoch,
         );
+        let cancel_backup = actor.cancel_backup.clone();
         let open_files = Arc::clone(&actor.open_files);
         let (completion, stopped) = crossbeam_channel::bounded::<()>(0);
         let shutdown_result = Arc::new(OnceLock::new());
@@ -353,6 +408,7 @@ impl CoreHandle {
             })?;
         Ok(Self {
             inner: Arc::new(Inner {
+                metadata,
                 open_files,
                 jobs,
                 root_access,
@@ -361,8 +417,12 @@ impl CoreHandle {
                 catalog: catalog_ref,
                 permissions,
                 waveforms: waveform_queue,
+                loudness_status,
+                loudness_exclude_tagged,
                 epoch,
+                playback_clock,
                 stopping,
+                cancel_backup,
                 stopped,
                 shutdown_result,
                 shutdown_stage,
@@ -666,10 +726,27 @@ impl CoreHandle {
                 })
             }
             Query::PlaybackLimits => {
-                let snapshot = &self.inner.published.load().snapshot;
+                let published = self.inner.published.load();
+                let now_ms = self.now_ms();
+                let clock = &self.inner.playback_clock;
+                let playback_limits = contract::PlaybackLimitsInfo {
+                    stop_after_current: published
+                        .snapshot
+                        .playback_limits
+                        .as_ref()
+                        .and_then(|limits| limits.stop_after_current.clone()),
+                    sleep_timer: published.sleep_deadline.map(|deadline| {
+                        contract::SleepTimerInfo {
+                            remaining_ms: deadline.saturating_sub(clock.now_ms()),
+                            sampled_at_ms: now_ms,
+                            includes_suspend: Some(clock.includes_suspend()),
+                        }
+                    }),
+                };
                 QueryResult::PlaybackLimits {
-                    playback_limits: snapshot.playback_limits.clone().unwrap_or_default(),
-                    now_ms: snapshot.now_ms,
+                    playback_limits,
+                    now_ms,
+                    seq: Some(published.snapshot.seq),
                 }
             }
             Query::Job { job } => jobs::get(&self.inner.jobs, job),
@@ -712,6 +789,8 @@ impl CoreHandle {
 
     fn answer_catalog(&self, query: Query, catalog: &dyn Catalog) -> QueryResult {
         match query {
+            Query::SafetyBackups => actor::backup::list(catalog, false),
+            Query::PendingRestore => actor::backup::list(catalog, true),
             query @ (Query::CoverEditPreview { .. } | Query::TagEditPreview { .. }) => {
                 self.available_preview(catalog.query(&query), catalog).0
             }
@@ -750,6 +829,18 @@ impl CoreHandle {
                 }
             }
             // Read from disk on the caller's thread, like the cover.
+            q @ (Query::MetadataSettings
+            | Query::ArtistPhotoBacklog { .. }
+            | Query::ArtistPhotoChoices { .. }
+            | Query::MetadataStatus { .. }
+            | Query::MetadataCandidates { .. }
+            | Query::MetadataCandidatePreview { .. }
+            | Query::ArtistImage { .. }
+            | Query::PlaybackLyrics { .. }) => self
+                .inner
+                .metadata
+                .query(catalog, q, &self.inner.tx)
+                .unwrap_or_else(|error| QueryResult::Err { error }),
             Query::Lyrics { track } => match catalog.lyrics(track) {
                 Ok(lyrics) => QueryResult::Lyrics { lyrics },
                 Err(error) => QueryResult::Err { error },
@@ -768,10 +859,58 @@ impl CoreHandle {
                 }
                 Err(error) => QueryResult::Err { error },
             },
-            Query::Loudness { track } => match catalog.loudness(track) {
-                Ok(loudness) => QueryResult::Loudness { loudness },
+            Query::Loudness { track } => match catalog
+                .loudness(track)
+                .and_then(|loudness| catalog.loudness_partial(track).map(|p| (loudness, p)))
+            {
+                Ok((loudness, partial)) => QueryResult::Loudness {
+                    loudness,
+                    partial: partial.map(|p| crate::contract::LoudnessPartialInfo {
+                        measured_frames: p.next_frame,
+                        total_frames: p.total_frames,
+                    }),
+                },
                 Err(error) => QueryResult::Err { error },
             },
+            Query::LoudnessNeeded {
+                list: crate::contract::LoudnessList::Queue,
+            } => {
+                let published = self.inner.published.load();
+                let ids: Vec<_> = published.queue.iter().map(|(_, track)| *track).collect();
+                match catalog.tracks_loudness_needed(&ids) {
+                    Ok(needed) => QueryResult::LoudnessNeeded { needed },
+                    Err(error) => QueryResult::Err { error },
+                }
+            }
+            Query::LoudnessStatus => {
+                match catalog.loudness_status(self.inner.loudness_exclude_tagged) {
+                    Ok((counts, lane)) => QueryResult::LoudnessStatus {
+                        measured: counts.measured,
+                        tagged: counts.tagged,
+                        partial: counts.partial,
+                        pending: counts.pending,
+                        batch_pending: counts.batch_pending,
+                        outside_queue: counts.outside_queue,
+                        failed: counts.failed,
+                        failures: counts
+                            .failures
+                            .into_iter()
+                            .map(|failure| contract::LoudnessFailure {
+                                track: contract::TrackId(failure.track.0),
+                                code: ErrorCode::parse(&failure.code),
+                                detail: failure.detail,
+                                failed_at_ms: failure.failed_at_ms,
+                                retrying: failure.retrying,
+                            })
+                            .collect(),
+                        manual: crate::loudness_scheduler::project_status(
+                            (**self.inner.loudness_status.load()).clone(),
+                            &lane,
+                        ),
+                    },
+                    Err(error) => QueryResult::Err { error },
+                }
+            }
             other => catalog.query(&other),
         }
     }
@@ -882,6 +1021,48 @@ impl CoreHandle {
             .catalog()?
             .cover_thumbnail(track, max_edge)
             .inspect_err(|e| self.note(e))
+    }
+
+    /// Local album cover projection for hosts that cannot display attributed photos.
+    pub fn artist_album_cover(
+        &self,
+        view: contract::ArtistView,
+        name: String,
+    ) -> Result<contract::QueryResult, ContractError> {
+        let catalog = self.inner.catalog()?;
+        let library = crate::metadata::store(catalog.as_ref())?;
+        self.inner.metadata.artist_album_cover(library, view, name)
+    }
+
+    /// Validate a local image for a UI choice. The returned token expires in five minutes.
+    pub fn stage_metadata_file(
+        &self,
+        target: contract::MetadataTarget,
+        bytes: &[u8],
+    ) -> Result<String, ContractError> {
+        let catalog = self.inner.catalog()?;
+        let lib = crate::metadata::store(catalog.as_ref())?;
+        self.inner.metadata.stage_metadata_file(lib, target, bytes)
+    }
+
+    /// Bytes for a current artist image reference. Re-query after a miss.
+    pub fn artist_image(
+        &self,
+        revision: &str,
+        max_edge: u32,
+    ) -> Result<Option<CoverArt>, ContractError> {
+        let catalog = self.inner.catalog()?;
+        let library = crate::metadata::store(catalog.as_ref())?;
+        self.inner
+            .metadata
+            .artist_image_bytes(library, revision, max_edge)
+            .map(|image| {
+                image.map(|art| CoverArt {
+                    mime: art.mime,
+                    data: art.data,
+                })
+            })
+            .inspect_err(|error| self.note(error))
     }
 
     /// Hands a failure that may tell of a problem with core's data to the actor
@@ -1001,6 +1182,7 @@ impl CoreHandle {
     /// Dropping the last core handle alone stops core and releases its catalog reference.
     pub fn shutdown(&self) {
         if !self.inner.stopping.swap(true, Ordering::AcqRel) {
+            self.inner.cancel_backup.store(true, Ordering::Release);
             let _ = self.inner.tx.send(Msg::Shutdown);
         }
     }

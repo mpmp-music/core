@@ -1,0 +1,8 @@
+{
+  "request_id": 127,
+  "idempotency_key": null,
+  "command": {
+    "type": "acknowledge_restore",
+    "safety_id": "copy"
+  }
+}

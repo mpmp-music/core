@@ -772,6 +772,8 @@ mod tests {
     #[test]
     fn agents_and_permissions_queries_are_refused() {
         assert!(refused_query(&json!({"type": "agents"})));
+        assert!(refused_query(&json!({"type": "safety_backups"})));
+        assert!(refused_query(&json!({"type":"pending_restore"})));
         assert!(refused_query(&json!({"type": "permissions", "limit": 5})));
         assert!(refused_query(
             &json!({"type": "permissions", "agent": "me", "limit": 5})

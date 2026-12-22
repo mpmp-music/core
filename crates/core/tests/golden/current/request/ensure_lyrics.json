@@ -1,0 +1,14 @@
+{
+  "request_id": 102,
+  "idempotency_key": null,
+  "command": {
+    "type": "lookup_metadata",
+    "target": {
+      "type": "lyrics",
+      "track": 42
+    },
+    "action": {
+      "type": "ensure"
+    }
+  }
+}

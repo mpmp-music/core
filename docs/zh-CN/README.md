@@ -6,7 +6,7 @@
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可)
 [![MSRV: Rust 1.90](https://img.shields.io/badge/MSRV-1.90-orange.svg)][msrv]
-[![API: 1.0](https://img.shields.io/badge/API-1.0-green.svg)][api]
+[![API: 1.2](https://img.shields.io/badge/API-1.2-green.svg)][api]
 
 [msrv]: ../../Cargo.toml
 [api]: api-v1-freeze.md
@@ -17,12 +17,12 @@ mpmp core 是播放器背后的引擎，而不是一个播放器应用。宿主�
 
 ## 功能
 
-- **播放**：FLAC、MP3、AAC/M4A、ALAC、Ogg Vorbis、WAV、AIFF，解码使用 [Symphonia](https://github.com/pdeljanov/Symphonia)；支持无缝切换、重采样、ReplayGain 与响度测量、输出设备选择、播完当前停止和睡眠定时。不解码 Opus，包括 Ogg 容器中的 Opus。
+- **播放**：FLAC、MP3、AAC-LC（含 M4A）、ALAC、Ogg Vorbis、WAV、AIFF，解码使用 [Symphonia](https://github.com/pdeljanov/Symphonia)；支持无缝切换、重采样、ReplayGain 与响度测量、输出设备选择、播完当前停止和睡眠定时。AAC-LC 只解码单声道和立体声，不解码 HE-AAC 和多声道 AAC。不解码 Opus，包括 Ogg 容器中的 Opus。
 - **信号路径报告**：报告处理音频的每个环节，并给出是否 bit-perfect 的结论（是、否或不确定）及其原因。
 - **曲库**：基于 SQLite，支持扫描文件夹、CUE、多艺术家标签、智能歌单、M3U 导入导出、歌词、波形、播放历史和评分。
 - **安全的文件修改**：改标签和替换内嵌封面采用可恢复的文件替换。新标签编辑的撤销和重做会逐字节还原整份文件。
 - **撤销日志**：曲库改动记录为操作，可以列出和撤销。
-- **一份契约**：API 1.0，附生成的 JSON Schema、规范性语义保证和 golden 示例；每个小版本冻结。
+- **一份契约**：API 1.2，附生成的 JSON Schema、规范性语义保证和 golden 示例。小版本发布时冻结：1.0 和 1.1 已冻结，1.2 仍在开发。
 - **Agent 权限**：每条命令按来源设有默认策略，用户可以为每个 Agent 放宽或收紧。永久删除必须经过用户确认。`player-mcp` 用于连接 MCP 客户端。
 
 ## 架构
@@ -76,9 +76,9 @@ cargo run -p mpmp-core --example embed -- ~/Music
 一个含两首曲目的文件夹的输出：
 
 ```text
-API 1.0, state Stopped, 0 queue entries
+API 1.2, state Stopped, 0 queue entries
 scan: {"type":"completed","report":{"type":"scan","added_count":2,"updated_count":0,"restored_count":0,"removed_count":0,"error_count":0,"first_errors":[]}}
-root: /home/me/Music (2 tracks)
+root: /example/Music (2 tracks)
 {"request_id":2,"result":{"type":"ok","changed":true,"queue_revision":1795172246544}}
 tracks in library: 2
 ```
@@ -91,10 +91,10 @@ tracks in library: 2
 
 ```toml
 [dependencies]
-mpmp-core = { git = "https://github.com/mpmp-music/core", tag = "v0.1.0" }
-mpmp-engine = { git = "https://github.com/mpmp-music/core", tag = "v0.1.0" }
-mpmp-library = { git = "https://github.com/mpmp-music/core", tag = "v0.1.0" }
-mpmp-media-io = { git = "https://github.com/mpmp-music/core", tag = "v0.1.0" }
+mpmp-core = { git = "https://github.com/mpmp-music/core", tag = "v0.2.0" }
+mpmp-engine = { git = "https://github.com/mpmp-music/core", tag = "v0.2.0" }
+mpmp-library = { git = "https://github.com/mpmp-music/core", tag = "v0.2.0" }
+mpmp-media-io = { git = "https://github.com/mpmp-music/core", tag = "v0.2.0" }
 ```
 
 工作区内所有 crate 共用一个版本，请把它们都固定到同一个 tag。想试用尚未发布的改动，可改用 `rev = "<commit>"`。
@@ -212,7 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 同一个 `add_root` 请求的 JSON 形式及其响应：
 
 ```json
-{"request_id":22,"idempotency_key":"ui-add-root-1","command":{"type":"add_root","path":"/home/me/Music"}}
+{"request_id":22,"idempotency_key":"ui-add-root-1","command":{"type":"add_root","path":"/example/Music"}}
 {"request_id":22,"result":{"type":"ok","changed":true,"queue_revision":1792500000021,"root":3,"job":7,"action":5120}}
 ```
 
@@ -240,12 +240,12 @@ cargo build --release -p mpmp-mcp --locked
 | 校验与代码生成 | [`docs/contract.schema.json`](../contract.schema.json)，由 Rust 类型生成，不适合直接阅读 |
 | 版本与兼容性 | [冻结规则](api-v1-freeze.md)和[变更记录](api-v1-changes.md) |
 
-API 1.0 冻结的是 JSON 线上格式和语义保证，而不是 Rust 签名。
+冻结的是 JSON 线上格式和语义保证，Rust 签名仍可能变化。
 
 ## 当前状态
 
-- API **1.0**，数据库 schema **1**，版本 **0.1.0**。首次公开只发布源码，见[发布说明](https://github.com/mpmp-music/core/releases/tag/v0.1.0)。
-- 平台：Windows、macOS 和 Linux。较早的开发版数据库的处理方式见[存储说明](design/storage.md)。
+- API **1.2**（开发中，1.0 和 1.1 已冻结），数据库 schema **7**，版本 **0.2.0**。只发布源码，见[发布说明](https://github.com/mpmp-music/core/releases/tag/v0.2.0)。
+- 平台：Windows、macOS 和 Linux。[mpmp 安卓版](https://github.com/mpmp-music/android)使用同一套核心，自带存储后端。较早的开发版数据库的处理方式见[存储说明](design/storage.md)。
 
 ## 文档
 

@@ -1,0 +1,9 @@
+{
+  "seq": 91,
+  "origin": {
+    "type": "ui"
+  },
+  "event": {
+    "type": "metadata_settings_changed"
+  }
+}

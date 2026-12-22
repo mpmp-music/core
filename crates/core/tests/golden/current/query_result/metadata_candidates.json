@@ -1,0 +1,31 @@
+{
+  "type": "metadata_candidates",
+  "revision": "r7",
+  "expires_at_ms": 1792541400000,
+  "candidates": [
+    {
+      "type": "lyrics",
+      "candidate_id": "c2",
+      "provider": "lrclib",
+      "score": 90,
+      "reasons": [
+        "manual_search"
+      ],
+      "title": "Dawn",
+      "artist": "Duo",
+      "album": "Day",
+      "duration_ms": 184000,
+      "format": "enhanced_lrc",
+      "instrumental": false,
+      "script": "kana",
+      "word_synced": true,
+      "merged_count": 3,
+      "in_use": true,
+      "line_count": 2,
+      "excerpt": [
+        "朝の窓",
+        "灯りがゆれる"
+      ]
+    }
+  ]
+}

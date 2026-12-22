@@ -1,0 +1,26 @@
+{
+  "request_id": 125,
+  "result": {
+    "type": "ok",
+    "backup": {
+      "version": 1,
+      "created_at": 1700000000000,
+      "counts": {
+        "tracks": 1
+      },
+      "matched": 0,
+      "unmatched": 1,
+      "skipped_plays": 0,
+      "skipped_choices": 0,
+      "matched_loudness": 0,
+      "token": "preview",
+      "safety_id": null,
+      "host": null,
+      "missing": [],
+      "skipped_playlists": [],
+      "warnings": {}
+    },
+    "changed": false,
+    "queue_revision": 1792500000011
+  }
+}

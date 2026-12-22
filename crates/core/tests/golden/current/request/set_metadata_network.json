@@ -1,0 +1,9 @@
+{
+  "request_id": 93,
+  "idempotency_key": null,
+  "command": {
+    "type": "set_metadata_network",
+    "enabled": true,
+    "allow_metered": false
+  }
+}

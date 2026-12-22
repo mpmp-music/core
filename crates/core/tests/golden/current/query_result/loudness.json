@@ -1,6 +1,7 @@
 {
   "type": "loudness",
   "loudness": {
+    "analysis_incomplete": true,
     "integrated_lufs": -24.5,
     "sample_peak": 0.5,
     "album_lufs": -20.0,

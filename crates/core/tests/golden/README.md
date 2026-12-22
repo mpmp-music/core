@@ -1,11 +1,12 @@
-# API 1.0 golden examples
+# API 1 golden examples
 
 See the [freeze policy](../../../../docs/api-v1-freeze.md). Tests live in `../contract_golden/`.
 
 | Directory | Contents | Maintenance |
 |---|---|---|
-| `current/` | 305 Request, Query, Response, QueryResult, and EventEnvelope examples generated from Rust values | Regenerate explicitly and avoid manual edits |
+| `current/` | 439 Request, Query, Response, QueryResult, and EventEnvelope examples generated from Rust values | Regenerate explicitly and avoid manual edits |
 | `v1.0/` | Complete API 1.0 copy of current plus the original schema bytes, for 306 files | Immutable after freezing |
+| `v1.1/` | Complete API 1.1 copy of current plus the original schema bytes, for 312 files | Immutable after freezing |
 
 `frozen_manifest.rs` independently pins the frozen file list and SHA-256 digests of the original bytes. Digest checks do not generate expected values. All `v*` directories in the golden root must match the declared sets. Leftover directories cause a failure.
 

@@ -1,0 +1,9 @@
+{
+  "request_id": 94,
+  "idempotency_key": null,
+  "command": {
+    "type": "set_metadata_provider",
+    "provider": "lrclib",
+    "enabled": true
+  }
+}

@@ -175,6 +175,10 @@ fn album_key(artist: &str, album: &str) -> String {
 
 fn track(id: i64, no: u32, title: &str, duration_ms: u64) -> TrackInfo {
     TrackInfo {
+        index_key: None,
+        composer: None,
+        work: None,
+        movement: None,
         id: TrackId(id),
         title: title.into(),
         title_from_file: false,
@@ -218,6 +222,7 @@ fn track(id: i64, no: u32, title: &str, duration_ms: u64) -> TrackInfo {
         skip_count: 1,
         last_played_at_ms: Some(NOW_MS - DAY_MS),
         first_played_at_ms: Some(1_745_100_000_000),
+        gain_data: GainData::Tags,
         replay_gain: Some(ReplayGainInfo {
             track_gain_db: Some(-7.9),
             track_peak: Some(0.98),
@@ -283,6 +288,7 @@ fn hires_track() -> TrackInfo {
         skip_count: 0,
         last_played_at_ms: None,
         first_played_at_ms: None,
+        gain_data: GainData::None,
         replay_gain: None,
         ..track(2310, 3, "Brass in Glass", 337_000)
     }
@@ -307,6 +313,7 @@ fn mp3_track() -> TrackInfo {
         size_bytes: 9_876_543,
         rating: Some(4),
         loved: false,
+        gain_data: GainData::None,
         replay_gain: Some(ReplayGainInfo {
             track_gain_db: Some(-4.2),
             track_peak: Some(0.89),
@@ -393,6 +400,17 @@ fn signal_path(
             SampleIntegrity::Unverified
         }),
         codec: track.codec.clone().unwrap_or_default(),
+        source: track.codec.as_ref().map(|codec| SignalSourceInfo {
+            decoder: DecoderInfo {
+                codec: codec.clone(),
+                implementation: "symphonia".into(),
+            },
+        }),
+        output_latency: Some(OutputLatencyInfo {
+            ms: 12.5,
+            estimated: false,
+            buffer_frames: Some(240),
+        }),
         lossless: track.lossless,
         source_rate: track.sample_rate.unwrap_or(44_100),
         source_channels: track.channels.unwrap_or(2),
@@ -465,6 +483,7 @@ fn audio(volume: f32, volume_db: Option<f32>, muted: bool, mode: ReplayGainMode)
         volume_db,
         muted,
         volume_mode: VolumeMode::Software,
+        loudness_policy: Some(LoudnessPolicy::OnImport),
         replay_gain: ReplayGainSettings {
             mode,
             preamp_db: 0.0,
@@ -480,6 +499,7 @@ fn snapshot(seq: u64) -> Snapshot {
         contract_version: CONTRACT_VERSION,
         contract_minor: CONTRACT_MINOR,
         features: vec![
+            "artist_cover_fallback".into(),
             "multi_artist".into(),
             "cover_edit".into(),
             "playback_limits".into(),
@@ -491,11 +511,16 @@ fn snapshot(seq: u64) -> Snapshot {
             "cue".into(),
             "edit_tags".into(),
             "automatic_loudness".into(),
+            "loudness_policy".into(),
+            "loudness_queue".into(),
+            "loudness_partial".into(),
+            "loudness_needed".into(),
             "paused_navigation".into(),
             "track_rows".into(),
             "album_paging".into(),
             "search_paging".into(),
             "enqueue_expected_current".into(),
+            "move_after_current".into(),
             "playlist_playback_guards".into(),
             "release_root".into(),
             "queue_candidates".into(),
@@ -503,6 +528,15 @@ fn snapshot(seq: u64) -> Snapshot {
             "job_queries".into(),
             "action_details".into(),
             "scan_error_codes".into(),
+            "library_sections".into(),
+            "album_work_grouping".into(),
+            "playback_lyrics".into(),
+            "lyrics_offset".into(),
+            "metadata_providers".into(),
+            "metadata_candidate_preview".into(),
+            "artist_images".into(),
+            "metadata_custom_files".into(),
+            "backup_restore".into(),
         ],
         now_ms: 3_605_250,
         state: PlayState::Stopped,
@@ -556,6 +590,11 @@ fn snapshot_playing() -> Snapshot {
             current_index: Some(1),
             next_entry: Some(entry(7)),
             natural_next_entry: Some(entry(7)),
+            failed_upcoming: vec![],
+            context: Some(QueueContextInfo {
+                kind: QueueContextKind::Album,
+                label: Some("Kites of Brass".into()),
+            }),
         },
         shuffle: true,
         repeat: RepeatMode::All,
@@ -609,6 +648,11 @@ fn snapshot_paused() -> Snapshot {
             current_index: Some(2),
             next_entry: Some(entry(4)),
             natural_next_entry: Some(entry(3)),
+            failed_upcoming: vec![],
+            context: Some(QueueContextInfo {
+                kind: QueueContextKind::AllTracks,
+                label: None,
+            }),
         },
         repeat: RepeatMode::One,
         now_ms: 3_640_020,
@@ -650,6 +694,11 @@ fn snapshot_lossy() -> Snapshot {
             current_index: Some(8),
             next_entry: Some(entry(10)),
             natural_next_entry: Some(entry(10)),
+            failed_upcoming: vec![],
+            context: Some(QueueContextInfo {
+                kind: QueueContextKind::Search,
+                label: Some("rain".into()),
+            }),
         },
         now_ms: 3_900_000,
         audio: audio(0.8, Some(-5.81), false, ReplayGainMode::Album),
@@ -763,9 +812,17 @@ fn favourites_query() -> TrackQuery {
 
 fn album_summary() -> AlbumSummary {
     AlbumSummary {
+        index_key: Some("K".into()),
+        work_grouping: WorkGrouping::Auto,
+        works: false,
         key: album_key("miren dalen", "kites of brass"),
         title: "Kites of Brass".into(),
         artist: Some("Miren Dalen".into()),
+        artists: vec![ArtistRef {
+            key: "person:v1:9534d53acedcff35f87de4c0d30a5eb5427b91bd3a14145bb7492ec103f86876"
+                .into(),
+            name: "Miren Dalen".into(),
+        }],
         year: Some(1959),
         track_count: 5,
         disc_count: 1,
@@ -777,9 +834,13 @@ fn album_summary() -> AlbumSummary {
 
 fn unknown_album_summary() -> AlbumSummary {
     AlbumSummary {
+        index_key: None,
+        work_grouping: WorkGrouping::Auto,
+        works: false,
         key: album_key("", ""),
         title: String::new(),
         artist: None,
+        artists: Vec::new(),
         year: None,
         track_count: 31,
         disc_count: 0,
@@ -796,6 +857,7 @@ fn manual_playlist() -> PlaylistSummary {
         kind: PlaylistKind::Manual,
         track_count: 2,
         duration_ms: 1_151_000,
+        cover_tracks: vec![so_what().id],
         revision: PlaylistRevision(8),
         created_at_ms: 1_750_000_000_000,
         updated_at_ms: NOW_MS - 2 * DAY_MS,
@@ -814,6 +876,7 @@ fn smart_playlist() -> PlaylistSummary {
         },
         track_count: 64,
         duration_ms: 17_300_000,
+        cover_tracks: vec![so_what().id],
         revision: PlaylistRevision(2),
         created_at_ms: 1_755_000_000_000,
         updated_at_ms: 1_755_000_000_000,
@@ -841,6 +904,7 @@ fn broken_smart_playlist() -> PlaylistSummary {
         },
         track_count: 0,
         duration_ms: 0,
+        cover_tracks: vec![],
         revision: PlaylistRevision(1),
         created_at_ms: 1_756_000_000_000,
         updated_at_ms: 1_756_000_000_000,
@@ -1008,6 +1072,12 @@ pub fn all() -> Vec<Golden> {
     let cases: serde_json::Value = serde_json::from_str(client_parity::SIGNAL).unwrap();
     for (index, case) in cases.as_array().unwrap().iter().enumerate() {
         let mut value = snapshot_playing();
+        if let Some(kind) = [QueueContextKind::Query, QueueContextKind::Tracks].get(index) {
+            value.queue.context = Some(QueueContextInfo {
+                kind: *kind,
+                label: None,
+            });
+        }
         value.current.as_mut().unwrap().signal_path =
             Some(serde_json::from_value(case["expected"].clone()).unwrap());
         g.result(
@@ -1020,6 +1090,129 @@ pub fn all() -> Vec<Golden> {
     playback_limits(&mut g);
     output_examples(&mut g);
     cover_examples(&mut g);
+    loudness_1_1_examples(&mut g);
+    g.request(
+        "move_after_current",
+        None,
+        Command::MoveAfterCurrent {
+            entries: vec![entry(7), entry(4)],
+            expected_revision: revision(19),
+            expected_current: entry(6),
+        },
+    );
+    g.request(
+        "play_search_names",
+        None,
+        Command::Play {
+            context: PlayContext::Search {
+                text: "calven".into(),
+                fields: Some(SearchFields::Names),
+            },
+            start: 0,
+            start_track: None,
+        },
+    );
+    g.request(
+        "enqueue_loudness_retry_failed",
+        None,
+        Command::EnqueueLoudness {
+            scope: LoudnessScope::RetryFailed,
+        },
+    );
+    metadata(&mut g);
+    g.query("pending_restore", Query::PendingRestore);
+    g.query("safety_backups", Query::SafetyBackups);
+    g.result(
+        "safety_backups",
+        QueryResult::SafetyBackups {
+            copies: vec![SafetyCopy {
+                id: "copy".into(),
+                created_at: 1700000000000,
+                counts: [("tracks".into(), 1)].into(),
+                report: BackupReport {
+                    version: 1,
+                    safety_id: Some("copy".into()),
+                    ..Default::default()
+                },
+            }],
+            pending: Some(PendingRestore {
+                safety_id: "copy".into(),
+                host: serde_json::json!({}),
+            }),
+        },
+    );
+    let path = String::from("/music/collection.mpmpbackup");
+    let host = serde_json::json!({});
+    g.request(
+        "export_backup",
+        None,
+        Command::ExportBackup {
+            path: path.clone(),
+            host: host.clone(),
+        },
+    );
+    g.request(
+        "inspect_backup",
+        None,
+        Command::InspectBackup { path: path.clone() },
+    );
+    g.ok(
+        "backup_preview",
+        g.request_id,
+        Receipt {
+            backup: Some(Box::new(BackupReport {
+                version: 1,
+                created_at: 1700000000000,
+                counts: [("tracks".into(), 1)].into(),
+                unmatched: 1,
+                token: Some("preview".into()),
+                ..Default::default()
+            })),
+            ..receipt(false, 11)
+        },
+    );
+    g.request(
+        "restore_backup",
+        None,
+        Command::RestoreBackup {
+            path,
+            expected: "preview".into(),
+            host: host.clone(),
+        },
+    );
+    g.ok(
+        "backup",
+        g.request_id,
+        Receipt {
+            backup: Some(Box::new(BackupReport {
+                version: 1,
+                created_at: 1700000000000,
+                counts: [("tracks".into(), 1)].into(),
+                matched: 0,
+                unmatched: 1,
+                skipped_plays: 2,
+                skipped_choices: 0,
+                matched_loudness: 0,
+                token: None,
+                safety_id: Some("copy".into()),
+                host: Some(host),
+                missing: vec![MissingSong {
+                    title: "Song".into(),
+                    artist: "Artist".into(),
+                    relative_path: "song.flac".into(),
+                }],
+                ..Default::default()
+            })),
+            ..receipt(true, 12)
+        },
+    );
+    g.request(
+        "acknowledge_restore",
+        None,
+        Command::AcknowledgeRestore {
+            safety_id: "copy".into(),
+        },
+    );
     g.all
 }
 
@@ -1053,6 +1246,7 @@ fn requests(g: &mut Goldens) {
         Command::Play {
             context: PlayContext::Search {
                 text: "calven".into(),
+                fields: None,
             },
             start: 0,
             start_track: None,
@@ -1458,6 +1652,14 @@ fn queries(g: &mut Goldens) {
             },
         );
         g.query(
+            &format!("artist_cover_{suffix}"),
+            Query::ArtistCover {
+                view: Some(view),
+                name: "Miren Dalen".into(),
+                exclude: vec![TrackId(1201)],
+            },
+        );
+        g.query(
             &format!("artist_albums_{suffix}"),
             Query::ArtistAlbums {
                 view: Some(view),
@@ -1473,11 +1675,99 @@ fn queries(g: &mut Goldens) {
                 artist_view: Some(view),
                 text: "Miren".into(),
                 kind: Some(SearchKind::Artists),
+                fields: None,
                 offset: 0,
                 limit: 100,
             },
         );
     }
+    g.request(
+        "set_album_work_grouping",
+        None,
+        Command::SetAlbumWorkGrouping {
+            album: album_summary().key,
+            mode: WorkGrouping::Off,
+        },
+    );
+    g.query(
+        "album_sections",
+        Query::Sections {
+            list: SectionList::Albums,
+            sort: AlbumSort::Title,
+            filter: None,
+            artist_view: None,
+        },
+    );
+    g.query(
+        "track_sections",
+        Query::Sections {
+            list: SectionList::Tracks,
+            sort: AlbumSort::ArtistDesc,
+            filter: Some(Filter::All),
+            artist_view: None,
+        },
+    );
+    g.query(
+        "artist_sections",
+        Query::Sections {
+            list: SectionList::Artists,
+            sort: AlbumSort::Artist,
+            filter: None,
+            artist_view: Some(ArtistView::Person),
+        },
+    );
+    g.result(
+        "sections",
+        QueryResult::Sections {
+            sections: vec![
+                Section {
+                    key: "#".into(),
+                    offset: 0,
+                },
+                Section {
+                    key: "K".into(),
+                    offset: 2,
+                },
+            ],
+        },
+    );
+    g.result(
+        "classical_album",
+        QueryResult::Album {
+            album: AlbumDetail {
+                summary: AlbumSummary {
+                    key: album_key("bach", "goldberg variations"),
+                    title: "Goldberg Variations".into(),
+                    artist: Some("Bach".into()),
+                    artists: Vec::new(),
+                    work_grouping: WorkGrouping::On,
+                    works: true,
+                    index_key: Some("G".into()),
+                    track_count: 2,
+                    ..album_summary()
+                },
+                tracks: vec![
+                    TrackInfo {
+                        index_key: Some("G".into()),
+                        composer: Some("Johann Sebastian Bach".into()),
+                        work: Some("Goldberg Variations".into()),
+                        movement: Some("Aria".into()),
+                        ..track(601, 1, "Goldberg Variations: Aria", 240_000)
+                    },
+                    TrackInfo {
+                        index_key: Some("G".into()),
+                        composer: Some("Johann Sebastian Bach".into()),
+                        work: Some("Goldberg Variations".into()),
+                        movement: Some("Variatio 1".into()),
+                        ..track(602, 2, "Goldberg Variations: Variatio 1", 68_000)
+                    },
+                ],
+                offset: 0,
+                total: 2,
+                next_offset: None,
+            },
+        },
+    );
     g.query(
         "tracks_artist_person",
         Query::Tracks {
@@ -1496,6 +1786,7 @@ fn queries(g: &mut Goldens) {
         "artists_person",
         QueryResult::Artists {
             artists: vec![ArtistSummary {
+                index_key: Some("M".into()),
                 key: Some(
                     "person:v1:9534d53acedcff35f87de4c0d30a5eb5427b91bd3a14145bb7492ec103f86876"
                         .into(),
@@ -1540,6 +1831,7 @@ fn queries(g: &mut Goldens) {
         Query::Search {
             artist_view: None,
             kind: None,
+            fields: None,
             offset: 0,
             text: "kites of brass".into(),
             limit: 20,
@@ -1602,6 +1894,29 @@ fn queries(g: &mut Goldens) {
             view: None,
             offset: 0,
             limit: 500,
+        },
+    );
+    g.query(
+        "artist_cover",
+        Query::ArtistCover {
+            view: None,
+            name: "Miren Dalen".into(),
+            exclude: vec![],
+        },
+    );
+    let album = album_summary();
+    g.result(
+        "artist_cover",
+        QueryResult::ArtistCover {
+            album: Some(album.key),
+            track: album.art_track,
+        },
+    );
+    g.result(
+        "artist_cover_empty",
+        QueryResult::ArtistCover {
+            album: None,
+            track: None,
         },
     );
     g.query(
@@ -2187,6 +2502,7 @@ fn query_results(g: &mut Goldens) {
                 tracks: vec![so_what()],
                 albums: vec![album_summary()],
                 artists: vec![ArtistSummary {
+                    index_key: Some("M".into()),
                     key: None,
                     name: "Miren Dalen".into(),
                     album_count: 2,
@@ -2345,12 +2661,14 @@ fn query_results(g: &mut Goldens) {
             indexing: None,
             artists: vec![
                 ArtistSummary {
+                    index_key: Some("M".into()),
                     key: None,
                     name: "Miren Dalen".into(),
                     album_count: 2,
                     track_count: 10,
                 },
                 ArtistSummary {
+                    index_key: Some("M".into()),
                     key: None,
                     name: "Soren Glen & João Galveno".into(),
                     album_count: 1,
@@ -2771,6 +3089,7 @@ fn permission_results(g: &mut Goldens) {
 fn lyrics_results(g: &mut Goldens) {
     let line = |start_ms, text: &str| LyricsLine {
         start_ms,
+        end_ms: None,
         text: text.into(),
         words: Vec::new(),
         translation: None,
@@ -2789,6 +3108,7 @@ fn lyrics_results(g: &mut Goldens) {
                 lines: vec![
                     line(Some(0), ""),
                     LyricsLine {
+                        end_ms: Some(14_000),
                         words: vec![
                             word(12_300, "Hel"),
                             word(12_650, "lo "),
@@ -2801,7 +3121,7 @@ fn lyrics_results(g: &mut Goldens) {
                         ..line(Some(15_000), "Goodbye")
                     },
                 ],
-                raw: "[00:00.00]\n[00:12.30]<00:12.30>Hel<00:12.65>lo <00:13.10>world\n\
+                raw: "[00:00.00]\n[00:12.30]<00:12.30>Hel<00:12.65>lo <00:13.10>world<00:14.00>\n\
                       [00:15.00]Goodbye\n[00:15.00]再见\n"
                     .into(),
             }),
@@ -2996,6 +3316,11 @@ fn events(g: &mut Goldens) {
                 current_index: Some(3),
                 next_entry: Some(entry(5)),
                 natural_next_entry: Some(entry(5)),
+                failed_upcoming: vec![entry(5)],
+                context: Some(QueueContextInfo {
+                    kind: QueueContextKind::Playlist,
+                    label: Some("Evening".into()),
+                }),
             },
         },
     );
@@ -3434,8 +3759,25 @@ fn loudness_examples(g: &mut Goldens) {
                 artist_view: None,
                 text: "Miren".into(),
                 kind: Some(kind),
+                fields: None,
                 offset: 1,
                 limit: 2,
+            },
+        );
+    }
+    for (name, fields) in [
+        ("search_tracks_all", SearchFields::All),
+        ("search_tracks_names", SearchFields::Names),
+    ] {
+        g.query(
+            name,
+            Query::Search {
+                artist_view: None,
+                text: "Miren".into(),
+                kind: Some(SearchKind::Tracks),
+                fields: Some(fields),
+                offset: 0,
+                limit: 20,
             },
         );
     }
@@ -3443,7 +3785,9 @@ fn loudness_examples(g: &mut Goldens) {
     g.result(
         "loudness",
         QueryResult::Loudness {
+            partial: None,
             loudness: Some(LoudnessInfo {
+                analysis_incomplete: true,
                 integrated_lufs: Some(-24.5),
                 sample_peak: 0.5,
                 album_lufs: Some(-20.0),
@@ -3455,7 +3799,9 @@ fn loudness_examples(g: &mut Goldens) {
     g.result(
         "loudness_silent",
         QueryResult::Loudness {
+            partial: None,
             loudness: Some(LoudnessInfo {
+                analysis_incomplete: false,
                 integrated_lufs: None,
                 sample_peak: 0.0,
                 album_lufs: None,
@@ -3464,7 +3810,13 @@ fn loudness_examples(g: &mut Goldens) {
             }),
         },
     );
-    g.result("loudness_none", QueryResult::Loudness { loudness: None });
+    g.result(
+        "loudness_none",
+        QueryResult::Loudness {
+            loudness: None,
+            partial: None,
+        },
+    );
     g.event(
         "job_progress_loudness",
         5040,
@@ -3743,6 +4095,10 @@ fn minor_2(g: &mut Goldens) {
         ActionDetails::SetRating { rating: Some(5) },
         ActionDetails::SetRating { rating: None },
         ActionDetails::SetLoved { loved: true },
+        ActionDetails::SetAlbumWorkGrouping {
+            album: album_summary().key,
+            mode: WorkGrouping::On,
+        },
         ActionDetails::Playlist {
             playlist: PlaylistId(4),
             name: "Road trip".into(),
@@ -3761,6 +4117,7 @@ fn minor_2(g: &mut Goldens) {
                 ActionDetails::Root { .. } => ActionKind::RootAdd,
                 ActionDetails::SetRating { .. } => ActionKind::SetRating,
                 ActionDetails::SetLoved { .. } => ActionKind::SetLoved,
+                ActionDetails::SetAlbumWorkGrouping { .. } => ActionKind::SetAlbumWorkGrouping,
                 ActionDetails::Playlist { .. } => ActionKind::PlaylistCreate,
                 _ => ActionKind::Undo,
             };
@@ -3834,6 +4191,7 @@ fn playback_limits(g: &mut Goldens) {
                 }),
             },
             now_ms: 100,
+            seq: Some(40),
         },
     );
     for (name, reason, action) in [
@@ -4495,6 +4853,1065 @@ fn cover_examples(g: &mut Goldens) {
                 role: CoverCandidateRole::Staged,
                 sha256: "abcdef0123456789".repeat(4),
             }),
+        },
+    );
+}
+
+fn loudness_1_1_examples(g: &mut Goldens) {
+    for (name, policy) in [
+        ("smart", LoudnessPolicy::Smart),
+        ("on_import", LoudnessPolicy::OnImport),
+        ("off", LoudnessPolicy::Off),
+    ] {
+        g.request(
+            &format!("set_loudness_policy_{name}"),
+            None,
+            Command::SetLoudnessPolicy { policy },
+        );
+    }
+    for (name, power, thermal) in [
+        ("saver", DevicePower::Saver, DeviceThermal::Normal),
+        ("normal", DevicePower::Normal, DeviceThermal::Normal),
+        ("charging", DevicePower::Charging, DeviceThermal::Severe),
+    ] {
+        g.request(
+            &format!("set_device_conditions_{name}"),
+            None,
+            Command::SetDeviceConditions { power, thermal },
+        );
+    }
+    for (name, scope) in [
+        ("all_pending", LoudnessScope::AllPending),
+        (
+            "album",
+            LoudnessScope::Album {
+                album: "silva\u{1f}night".into(),
+            },
+        ),
+        (
+            "tracks",
+            LoudnessScope::Tracks {
+                tracks: vec![TrackId(42)],
+            },
+        ),
+    ] {
+        g.request(
+            &format!("enqueue_loudness_{name}"),
+            None,
+            Command::EnqueueLoudness { scope },
+        );
+    }
+    g.request("pause_loudness", None, Command::PauseLoudness);
+    g.request("resume_loudness", None, Command::ResumeLoudness);
+    g.request("clear_loudness_queue", None, Command::ClearLoudnessQueue);
+    for (name, list) in [
+        ("queue", LoudnessList::Queue),
+        ("library", LoudnessList::Library),
+        (
+            "album",
+            LoudnessList::Context {
+                context: PlayContext::Album {
+                    key: so_what().album_key,
+                },
+            },
+        ),
+        (
+            "artist",
+            LoudnessList::Context {
+                context: PlayContext::Query {
+                    query: TrackQuery {
+                        filter: Filter::ArtistPerson {
+                            name: "Miren Dalen".into(),
+                        },
+                        sort: vec![],
+                    },
+                },
+            },
+        ),
+        (
+            "search_names",
+            LoudnessList::Context {
+                context: PlayContext::Search {
+                    text: "Miren".into(),
+                    fields: Some(SearchFields::Names),
+                },
+            },
+        ),
+    ] {
+        g.query(
+            &format!("loudness_needed_{name}"),
+            Query::LoudnessNeeded { list },
+        );
+    }
+    g.result(
+        "loudness_needed",
+        QueryResult::LoudnessNeeded { needed: true },
+    );
+    let mut measured = so_what();
+    measured.gain_data = GainData::Measured;
+    if let Some(gain) = &mut measured.replay_gain {
+        gain.track_source = GainDataSource::Automatic;
+    }
+    g.result(
+        "track_rows_measured",
+        QueryResult::TrackRows {
+            tracks: vec![measured],
+        },
+    );
+    let mut failed = so_what();
+    failed.gain_data = GainData::Failed;
+    g.result(
+        "track_rows_loudness_failed",
+        QueryResult::TrackRows {
+            tracks: vec![failed],
+        },
+    );
+    g.query("loudness_status", Query::LoudnessStatus);
+    g.result(
+        "loudness_status",
+        QueryResult::LoudnessStatus {
+            measured: 42,
+            tagged: 11,
+            partial: 3,
+            pending: 9,
+            batch_pending: 12,
+            outside_queue: 12,
+            failed: 1,
+            failures: vec![LoudnessFailure {
+                track: TrackId(42),
+                code: ErrorCode::DecodeError,
+                detail: Some("decode error: packet reader: unexpected end of file".into()),
+                failed_at_ms: Some(NOW_MS),
+                retrying: false,
+            }],
+            manual: LoudnessQueueStatus::default(),
+        },
+    );
+    g.result(
+        "loudness_status_retrying",
+        QueryResult::LoudnessStatus {
+            measured: 0,
+            tagged: 0,
+            partial: 0,
+            pending: 0,
+            batch_pending: 0,
+            outside_queue: 0,
+            failed: 1,
+            failures: vec![LoudnessFailure {
+                track: TrackId(42),
+                code: ErrorCode::DecodeError,
+                detail: None,
+                failed_at_ms: None,
+                retrying: true,
+            }],
+            manual: LoudnessQueueStatus {
+                state: LoudnessLaneState::Running,
+                total: 1,
+                remaining: 1,
+                current_track: Some(TrackId(42)),
+                ..Default::default()
+            },
+        },
+    );
+    g.result(
+        "loudness_partial",
+        QueryResult::Loudness {
+            loudness: None,
+            partial: Some(LoudnessPartialInfo {
+                measured_frames: 44100,
+                total_frames: Some(88200),
+            }),
+        },
+    );
+    g.event(
+        "loudness_queue_changed",
+        5030,
+        None,
+        Event::LoudnessQueueChanged {
+            manual: LoudnessQueueStatus {
+                state: LoudnessLaneState::Running,
+                waiting_for: None,
+                next_check_at_ms: None,
+                deferred: 0,
+                reason: None,
+                remaining: 3,
+                done: 2,
+                total: 5,
+                current_track: Some(TrackId(42)),
+                fraction: Some(0.5),
+            },
+        },
+    );
+    for (name, wait) in [
+        ("playback", LoudnessWait::Playback),
+        ("checkpoint", LoudnessWait::Checkpoint),
+        ("rescan", LoudnessWait::Rescan),
+        ("retry", LoudnessWait::Retry),
+        ("decoder", LoudnessWait::Decoder),
+        ("access", LoudnessWait::Access),
+    ] {
+        g.event(
+            &format!("loudness_queue_waiting_{name}"),
+            5032,
+            None,
+            Event::LoudnessQueueChanged {
+                manual: LoudnessQueueStatus {
+                    state: LoudnessLaneState::Waiting,
+                    waiting_for: Some(wait),
+                    next_check_at_ms: Some(1_800_000_060_000),
+                    deferred: 2,
+                    remaining: 1,
+                    done: 2,
+                    total: 3,
+                    ..Default::default()
+                },
+            },
+        );
+    }
+    for (name, reason) in [
+        ("user", LoudnessPauseReason::User),
+        (
+            "power_saver",
+            LoudnessPauseReason::System {
+                reason: LoudnessSystemPause::PowerSaver,
+            },
+        ),
+        (
+            "low_battery",
+            LoudnessPauseReason::System {
+                reason: LoudnessSystemPause::LowBattery,
+            },
+        ),
+        (
+            "thermal",
+            LoudnessPauseReason::System {
+                reason: LoudnessSystemPause::Thermal,
+            },
+        ),
+    ] {
+        g.event(
+            &format!("loudness_queue_paused_{name}"),
+            5031,
+            None,
+            Event::LoudnessQueueChanged {
+                manual: LoudnessQueueStatus {
+                    state: LoudnessLaneState::Paused,
+                    reason: Some(reason),
+                    remaining: 3,
+                    done: 2,
+                    total: 5,
+                    ..LoudnessQueueStatus::default()
+                },
+            },
+        );
+    }
+}
+
+fn metadata(g: &mut Goldens) {
+    let track = TrackId(42);
+    let target = MetadataTarget::Lyrics { track };
+    let job = JobId(CLOCK + 19);
+    let provider = "lrclib".to_string();
+    let revision = "r7".to_string();
+    let candidate_id = "c2".to_string();
+    let mut err = ContractError::failed(ErrorCode::ProviderRateLimited, "Rate limited").retryable();
+    err.details.provider = Some(provider.clone());
+    err.details.retry_at_ms = Some(NOW_MS + 9000);
+    g.err("provider_rate_limited", 8, err.clone());
+    g.ok(
+        "metadata_job",
+        7,
+        Receipt {
+            job: Some(job),
+            changed: true,
+            ..Default::default()
+        },
+    );
+    g.request(
+        "set_metadata_network",
+        None,
+        Command::SetMetadataNetwork {
+            enabled: true,
+            allow_metered: false,
+        },
+    );
+    g.request(
+        "set_metadata_provider",
+        None,
+        Command::SetMetadataProvider {
+            provider: provider.clone(),
+            enabled: true,
+        },
+    );
+    for state in [
+        MetadataNetworkState::Unavailable,
+        MetadataNetworkState::Offline,
+        MetadataNetworkState::Metered,
+        MetadataNetworkState::Unmetered,
+        MetadataNetworkState::Unclassified,
+    ] {
+        g.request(
+            &format!(
+                "set_metadata_network_state_{}",
+                serde_json::to_value(state).unwrap().as_str().unwrap()
+            ),
+            None,
+            Command::SetMetadataNetworkState { state },
+        );
+    }
+    g.request(
+        "set_lyrics_offset",
+        None,
+        Command::SetLyricsOffset {
+            track: Some(track),
+            delay_ms: Some(-300),
+        },
+    );
+    g.request(
+        "reset_lyrics_offset",
+        None,
+        Command::SetLyricsOffset {
+            track: None,
+            delay_ms: None,
+        },
+    );
+    g.request(
+        "ensure_lyrics",
+        None,
+        Command::LookupMetadata {
+            target: target.clone(),
+            action: MetadataAction::Ensure,
+        },
+    );
+    g.request(
+        "search_lyrics",
+        None,
+        Command::LookupMetadata {
+            target: target.clone(),
+            action: MetadataAction::Search {
+                provider: provider.clone(),
+                terms: Some(MetadataTerms::Lyrics {
+                    title: "Dawn".into(),
+                    artist: "Duo".into(),
+                    album: Some("Day".into()),
+                }),
+            },
+        },
+    );
+    for (name, choice) in [
+        ("auto", MetadataChoice::Auto),
+        ("never", MetadataChoice::Never),
+        (
+            "pin",
+            MetadataChoice::Pin {
+                candidate_id: candidate_id.clone(),
+            },
+        ),
+    ] {
+        g.request(
+            &format!("metadata_choice_{name}"),
+            None,
+            Command::SetMetadataChoice {
+                target: target.clone(),
+                expected_revision: revision.clone(),
+                choice,
+            },
+        );
+    }
+    g.request("cancel_metadata", None, Command::CancelMetadata { job });
+    g.request("clear_metadata_cache", None, Command::ClearMetadataCache);
+    let artist_name = "Miren Dalen".to_owned();
+    let artist_target = MetadataTarget::ArtistImage {
+        view: ArtistView::Person,
+        name: artist_name.clone(),
+    };
+    let artist_revision = "r-artist-choice".to_owned();
+    let artist_album = "miren dalen\u{1f}kites of brass".to_owned();
+    for (name, choice) in [
+        ("auto", MetadataChoice::Auto),
+        ("never", MetadataChoice::Never),
+        (
+            "album_cover",
+            MetadataChoice::AlbumCover {
+                album_key: artist_album.clone(),
+            },
+        ),
+    ] {
+        g.request(
+            &format!("artist_image_choice_{name}"),
+            None,
+            Command::SetMetadataChoice {
+                target: artist_target.clone(),
+                expected_revision: artist_revision.clone(),
+                choice,
+            },
+        );
+    }
+    for (name, view) in [
+        ("person", ArtistView::Person),
+        ("album_group", ArtistView::AlbumGroup),
+    ] {
+        g.query(
+            &format!("artist_image_{name}"),
+            Query::ArtistImage {
+                view,
+                name: artist_name.clone(),
+            },
+        );
+    }
+    let artist_candidate = "c-image".to_owned();
+    for (name, action) in [
+        ("ensure", MetadataAction::Ensure),
+        (
+            "search",
+            MetadataAction::Search {
+                provider: "theaudiodb".into(),
+                terms: Some(MetadataTerms::Artist {
+                    name: artist_name.clone(),
+                }),
+            },
+        ),
+        (
+            "images",
+            MetadataAction::Images {
+                candidate_id: Some("c-person".into()),
+            },
+        ),
+        (
+            "pinned_images",
+            MetadataAction::Images { candidate_id: None },
+        ),
+        (
+            "preview",
+            MetadataAction::Preview {
+                candidate_id: artist_candidate.clone(),
+            },
+        ),
+    ] {
+        g.request(
+            &format!("artist_metadata_{name}"),
+            None,
+            Command::LookupMetadata {
+                target: artist_target.clone(),
+                action,
+            },
+        );
+    }
+    for (name, choice) in [
+        ("review", MetadataChoice::Review),
+        (
+            "pin",
+            MetadataChoice::Pin {
+                candidate_id: artist_candidate.clone(),
+            },
+        ),
+    ] {
+        g.request(
+            &format!("artist_image_choice_{name}"),
+            None,
+            Command::SetMetadataChoice {
+                target: artist_target.clone(),
+                expected_revision: artist_revision.clone(),
+                choice,
+            },
+        );
+    }
+    g.query(
+        "artist_metadata_candidates",
+        Query::MetadataCandidates {
+            target: artist_target.clone(),
+        },
+    );
+    let mbid = "01234567-89ab-cdef-0123-456789abcdef".to_owned();
+    g.result(
+        "artist_metadata_candidates",
+        QueryResult::MetadataCandidates {
+            revision: artist_revision.clone(),
+            expires_at_ms: Some(NOW_MS + 600000),
+            candidates: vec![
+                MetadataCandidate::Person {
+                    candidate_id: "c-person".into(),
+                    provider: "theaudiodb".into(),
+                    score: 90,
+                    reasons: vec!["album".into()],
+                    mbid: mbid.clone(),
+                    name: artist_name.clone(),
+                    aliases: vec!["Miren".into()],
+                    kind: Some("Person".into()),
+                    area: Some("France".into()),
+                    years: Some("1980–".into()),
+                    disambiguation: "singer".into(),
+                    matched_albums: vec!["Mountain Lights".into()],
+                    matched_name: Some("Miren".into()),
+                },
+                MetadataCandidate::Image {
+                    candidate_id: artist_candidate,
+                    provider: "theaudiodb".into(),
+                    score: 95,
+                    reasons: vec!["preferred".into()],
+                    mbid,
+                    title: "Thumbnail".into(),
+                    width: 600,
+                    height: 800,
+                    attribution: Attribution {
+                        title: "Miren in concert".into(),
+                        author: "".into(),
+                        credit: "TheAudioDB".into(),
+                        source_url: "https://www.theaudiodb.com/artist/12345".into(),
+                        license: "unknown".into(),
+                        version: None,
+                        jurisdiction: None,
+                        license_url: None,
+                        pd_basis: None,
+                        notices: vec![],
+                        changes: vec![],
+                    },
+                    preview_revision: Some("preview-artist-photo".into()),
+                    wide: true,
+                },
+            ],
+        },
+    );
+    g.query(
+        "artist_image_status",
+        Query::MetadataStatus {
+            target: artist_target.clone(),
+        },
+    );
+    g.request(
+        "set_theaudiodb_key",
+        None,
+        Command::SetTheaudiodbKey {
+            key: MetadataApiKey(String::new()),
+        },
+    );
+    g.request("clear_theaudiodb_key", None, Command::ClearTheaudiodbKey);
+    g.request(
+        "dismiss_artist_source_notice",
+        None,
+        Command::DismissArtistSourceNotice,
+    );
+    g.request(
+        "artist_metadata_ensure_background",
+        None,
+        Command::LookupMetadata {
+            target: artist_target.clone(),
+            action: MetadataAction::EnsureBackground,
+        },
+    );
+    g.request(
+        "artist_image_choice_custom",
+        None,
+        Command::SetMetadataChoice {
+            target: artist_target.clone(),
+            expected_revision: artist_revision.clone(),
+            choice: MetadataChoice::Custom {
+                token: "staged-image".into(),
+            },
+        },
+    );
+    g.query(
+        "artist_photo_backlog",
+        Query::ArtistPhotoBacklog {
+            limit: 10,
+            view: ArtistView::Person,
+        },
+    );
+    g.query(
+        "artist_photo_choices",
+        Query::ArtistPhotoChoices {
+            offset: 0,
+            limit: 10,
+            view: ArtistView::Person,
+        },
+    );
+    g.result(
+        "artist_photo_backlog",
+        QueryResult::ArtistPhotoBacklog {
+            total: 17,
+            with_picture: 5,
+            remaining: 4,
+            needs_choice: 3,
+            nothing_found: 2,
+            failed: 1,
+            excluded: 2,
+            next: vec![artist_name.clone()],
+            blocked: None,
+        },
+    );
+    g.result(
+        "artist_photo_backlog_blocked",
+        QueryResult::ArtistPhotoBacklog {
+            total: 17,
+            with_picture: 5,
+            remaining: 4,
+            needs_choice: 3,
+            nothing_found: 2,
+            failed: 1,
+            excluded: 2,
+            next: vec![],
+            blocked: Some(err.clone()),
+        },
+    );
+    g.result(
+        "artist_photo_choices",
+        QueryResult::ArtistPhotoChoices {
+            total: 3,
+            names: vec![artist_name.clone()],
+        },
+    );
+    let artist_status = MetadataStatus {
+        mode: MetadataMode::AlbumCover,
+        revision: artist_revision.clone(),
+        state: MetadataState::Ready,
+        local_plain: false,
+        job: None,
+        stage: None,
+        provider: None,
+        updated_at_ms: None,
+        retry_at_ms: None,
+        error: None,
+    };
+    g.result(
+        "artist_image_album_cover",
+        QueryResult::ArtistImage {
+            image: Some(ArtistImage::AlbumCover {
+                album_key: artist_album,
+                album_title: "Kites of Brass".into(),
+                art_track: TrackId(1201),
+                cover_revision: None,
+                revision: "r-cover".into(),
+            }),
+            status: artist_status.clone(),
+        },
+    );
+    g.result(
+        "artist_image_custom",
+        QueryResult::ArtistImage {
+            image: Some(ArtistImage::Custom {
+                revision: "custom-rev".into(),
+                width: 1024,
+                height: 768,
+            }),
+            status: MetadataStatus {
+                mode: MetadataMode::Custom,
+                state: MetadataState::Ready,
+                ..artist_status.clone()
+            },
+        },
+    );
+    g.result(
+        "artist_image_photo",
+        QueryResult::ArtistImage {
+            image: Some(ArtistImage::Photo {
+                revision: "r-photo".into(),
+                width: 600,
+                height: 800,
+                provider: "example".into(),
+                attribution: Attribution {
+                    title: "Miren".into(),
+                    author: "Lee Example".into(),
+                    credit: "Photo by Lee Example".into(),
+                    source_url: "https://example.org/photo".into(),
+                    license: "CC BY 4.0".into(),
+                    version: Some("4.0".into()),
+                    jurisdiction: None,
+                    license_url: Some("https://creativecommons.org/licenses/by/4.0/".into()),
+                    pd_basis: None,
+                    notices: vec!["Photo credit retained".into()],
+                    changes: vec!["Scaled".into()],
+                },
+            }),
+            status: MetadataStatus {
+                mode: MetadataMode::Pin,
+                provider: Some("example".into()),
+                ..artist_status.clone()
+            },
+        },
+    );
+    g.result(
+        "artist_image_cover_revision",
+        QueryResult::ArtistImage {
+            image: Some(ArtistImage::AlbumCover {
+                album_key: "miren dalen\u{1f}kites of brass".into(),
+                album_title: "Kites of Brass".into(),
+                art_track: TrackId(1201),
+                cover_revision: Some("r-track-cover".into()),
+                revision: "r-cover".into(),
+            }),
+            status: artist_status.clone(),
+        },
+    );
+    for (name, license, jurisdiction, pd_basis) in [
+        ("ported", "CC BY-SA 2.1 JP", Some("jp".to_owned()), None),
+        (
+            "public_domain",
+            "Public domain",
+            None,
+            Some("PD-old-100".to_owned()),
+        ),
+    ] {
+        g.result(
+            &format!("artist_image_{name}"),
+            QueryResult::ArtistImage {
+                image: Some(ArtistImage::Photo {
+                    revision: "r-photo".into(),
+                    width: 600,
+                    height: 800,
+                    provider: "example".into(),
+                    attribution: Attribution {
+                        title: "Miren".into(),
+                        author: "Lee Example".into(),
+                        credit: "Photo by Lee Example".into(),
+                        source_url: "https://example.org/photo".into(),
+                        license: license.into(),
+                        version: jurisdiction.as_ref().map(|_| "2.1".into()),
+                        license_url: jurisdiction
+                            .as_ref()
+                            .map(|_| "https://creativecommons.org/licenses/by-sa/2.1/jp/".into()),
+                        jurisdiction,
+                        pd_basis,
+                        notices: vec![],
+                        changes: vec![],
+                    },
+                }),
+                status: MetadataStatus {
+                    mode: MetadataMode::Pin,
+                    provider: Some("example".into()),
+                    ..artist_status.clone()
+                },
+            },
+        );
+    }
+    g.result(
+        "artist_image_empty",
+        QueryResult::ArtistImage {
+            image: None,
+            status: MetadataStatus {
+                mode: MetadataMode::Review,
+                state: MetadataState::NeedsChoice,
+                ..artist_status
+            },
+        },
+    );
+    g.result(
+        "artist_image_artist_not_found",
+        QueryResult::Err {
+            error: ContractError::new(
+                ErrorKind::NotFound,
+                ErrorCode::ArtistNotFound,
+                "artist_not_found",
+            ),
+        },
+    );
+    g.event(
+        "artist_image_changed",
+        107,
+        Some(Origin::Ui),
+        Event::MetadataChanged {
+            target: artist_target,
+            revision: artist_revision,
+            state: MetadataState::Ready,
+            job: None,
+            stage: None,
+        },
+    );
+    g.query("metadata_settings", Query::MetadataSettings);
+    g.query(
+        "metadata_candidates",
+        Query::MetadataCandidates {
+            target: target.clone(),
+        },
+    );
+    g.query(
+        "metadata_candidate_preview",
+        Query::MetadataCandidatePreview {
+            target: target.clone(),
+            candidate_id: candidate_id.clone(),
+        },
+    );
+    g.query(
+        "metadata_status",
+        Query::MetadataStatus {
+            target: target.clone(),
+        },
+    );
+    g.query("playback_lyrics", Query::PlaybackLyrics { track });
+    g.result(
+        "metadata_settings",
+        QueryResult::MetadataSettings {
+            network_enabled: true,
+            allow_metered: false,
+            lyrics_delay_ms: 0,
+            network_state: MetadataNetworkState::Unmetered,
+            providers: vec![
+                MetadataProvider {
+                    id: provider.clone(),
+                    version: "1.0.0".into(),
+                    capabilities: vec![MetadataCapability::Lyrics],
+                    needs_network: true,
+                    enabled: true,
+                    priority: 0,
+                    has_key: None,
+                    key_check: None,
+                },
+                MetadataProvider {
+                    id: "theaudiodb".into(),
+                    version: "1.0.0".into(),
+                    capabilities: vec![MetadataCapability::ArtistImages],
+                    needs_network: true,
+                    enabled: false,
+                    priority: 0,
+                    has_key: Some(true),
+                    key_check: Some(MetadataKeyCheck::Ok),
+                },
+            ],
+            artist_source_replaced: false,
+        },
+    );
+    g.result(
+        "metadata_source_replaced",
+        QueryResult::MetadataSettings {
+            network_enabled: true,
+            allow_metered: false,
+            lyrics_delay_ms: 0,
+            network_state: MetadataNetworkState::Unmetered,
+            providers: vec![MetadataProvider {
+                id: "theaudiodb".into(),
+                version: "1.0.0".into(),
+                capabilities: vec![MetadataCapability::ArtistImages],
+                needs_network: true,
+                enabled: false,
+                priority: 0,
+                has_key: Some(false),
+                key_check: Some(MetadataKeyCheck::Unknown),
+            }],
+            artist_source_replaced: true,
+        },
+    );
+    for check in [MetadataKeyCheck::Rejected, MetadataKeyCheck::Unknown] {
+        g.result(
+            &format!("metadata_key_{check:?}").to_lowercase(),
+            QueryResult::MetadataSettings {
+                network_enabled: true,
+                allow_metered: false,
+                lyrics_delay_ms: 0,
+                network_state: MetadataNetworkState::Unmetered,
+                providers: vec![MetadataProvider {
+                    id: "theaudiodb".into(),
+                    version: "1.0.0".into(),
+                    capabilities: vec![MetadataCapability::ArtistImages],
+                    needs_network: true,
+                    enabled: true,
+                    priority: 0,
+                    has_key: Some(true),
+                    key_check: Some(check),
+                }],
+                artist_source_replaced: false,
+            },
+        );
+    }
+    g.result(
+        "metadata_theaudiodb",
+        QueryResult::MetadataStatus {
+            status: MetadataStatus {
+                mode: MetadataMode::Auto,
+                revision: "artist-r55".into(),
+                state: MetadataState::Running,
+                job: Some(job),
+                stage: Some(MetadataStage::Theaudiodb),
+                provider: Some("theaudiodb".into()),
+                updated_at_ms: None,
+                retry_at_ms: None,
+                error: None,
+                local_plain: false,
+            },
+        },
+    );
+    let status = MetadataStatus {
+        local_plain: false,
+        mode: MetadataMode::Pin,
+        revision: revision.clone(),
+        state: MetadataState::Ready,
+        job: None,
+        stage: None,
+        provider: Some(provider.clone()),
+        updated_at_ms: Some(NOW_MS),
+        retry_at_ms: None,
+        error: None,
+    };
+    g.result(
+        "playback_lyrics",
+        QueryResult::PlaybackLyrics {
+            lyrics: Some(PlaybackLyrics {
+                source: LyricsSource::Provider,
+                provider: Some(provider.clone()),
+                cached: true,
+                format: LyricsFormat::Lrc,
+                lines: vec![LyricsLine {
+                    start_ms: Some(1000),
+                    end_ms: Some(3500),
+                    text: "Dawn winds turn my paper wheel".into(),
+                    translation: None,
+                    words: vec![],
+                }],
+            }),
+            instrumental: false,
+            track_delay_ms: Some(0),
+            effective_delay_ms: 0,
+            status: status.clone(),
+        },
+    );
+    g.result(
+        "metadata_status",
+        QueryResult::MetadataStatus {
+            status: MetadataStatus {
+                mode: MetadataMode::Auto,
+                state: MetadataState::Failed,
+                retry_at_ms: err.details.retry_at_ms,
+                error: Some(err),
+                ..status.clone()
+            },
+        },
+    );
+    g.result(
+        "metadata_candidates",
+        QueryResult::MetadataCandidates {
+            revision: revision.clone(),
+            expires_at_ms: Some(NOW_MS + 600000),
+            candidates: vec![MetadataCandidate::Lyrics {
+                candidate_id,
+                provider,
+                score: 90,
+                reasons: vec!["manual_search".into()],
+                title: "Dawn".into(),
+                artist: "Duo".into(),
+                album: Some("Day".into()),
+                duration_ms: Some(184000),
+                format: Some(LyricsFormat::EnhancedLrc),
+                instrumental: false,
+                script: LyricsScript::Kana,
+                word_synced: true,
+                merged_count: Some(3),
+                in_use: true,
+                line_count: 2,
+                excerpt: vec!["朝の窓".into(), "灯りがゆれる".into()],
+            }],
+        },
+    );
+    g.result(
+        "metadata_candidate_preview",
+        QueryResult::MetadataCandidatePreview {
+            lines: vec![
+                MetadataPreviewLine {
+                    start_ms: Some(750),
+                    text: "朝の窓".into(),
+                },
+                MetadataPreviewLine {
+                    start_ms: Some(2210),
+                    text: "灯りがゆれる".into(),
+                },
+            ],
+        },
+    );
+    g.event(
+        "metadata_settings_changed",
+        91,
+        Some(Origin::Ui),
+        Event::MetadataSettingsChanged,
+    );
+    for (i, state) in [
+        MetadataState::Idle,
+        MetadataState::Blocked,
+        MetadataState::Queued,
+        MetadataState::Running,
+        MetadataState::Ready,
+        MetadataState::NeedsChoice,
+        MetadataState::NotFound,
+        MetadataState::Failed,
+        MetadataState::Cancelled,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        g.event(
+            &format!(
+                "metadata_changed_{}",
+                serde_json::to_value(state).unwrap().as_str().unwrap()
+            ),
+            92 + i as u64,
+            None,
+            Event::MetadataChanged {
+                target: target.clone(),
+                revision: revision.clone(),
+                state,
+                job: (i >= 2).then_some(job),
+                stage: (i == 3).then_some(MetadataStage::Lyrics),
+            },
+        );
+    }
+    for (name, stage) in [
+        ("local", MetadataStage::Local),
+        ("save", MetadataStage::Save),
+        ("identity", MetadataStage::Identity),
+        ("download", MetadataStage::Download),
+    ] {
+        g.result(
+            &format!("metadata_{name}"),
+            QueryResult::MetadataStatus {
+                status: MetadataStatus {
+                    job: Some(job),
+                    stage: Some(stage),
+                    state: MetadataState::Running,
+                    ..status.clone()
+                },
+            },
+        );
+    }
+    g.result(
+        "metadata_never",
+        QueryResult::MetadataStatus {
+            status: MetadataStatus {
+                mode: MetadataMode::Never,
+                local_plain: true,
+                state: MetadataState::Blocked,
+                provider: None,
+                ..status
+            },
+        },
+    );
+    g.event(
+        "metadata_finished",
+        106,
+        Some(Origin::Ui),
+        Event::JobFinished {
+            job,
+            kind: JobKind::Metadata,
+            outcome: JobOutcome::Completed {
+                report: JobReport::Metadata {
+                    state: MetadataState::NeedsChoice,
+                    candidate_count: 1,
+                },
+            },
+        },
+    );
+    g.result(
+        "metadata_jobs",
+        QueryResult::Jobs {
+            offset: 0,
+            jobs: vec![JobSummary {
+                id: job,
+                kind: JobKind::Metadata,
+                state: JobState::Completed,
+                progress: Some(JobProgressInfo {
+                    done: 1,
+                    total: Some(1),
+                }),
+                counts: Some(JobCounts::Metadata { candidate_count: 1 }),
+                error: None,
+            }],
+            total: 1,
+            next_offset: None,
         },
     );
 }

@@ -1,0 +1,28 @@
+{
+  "type": "loudness_status",
+  "measured": 42,
+  "tagged": 11,
+  "partial": 3,
+  "pending": 9,
+  "batch_pending": 12,
+  "outside_queue": 12,
+  "failed": 1,
+  "failures": [
+    {
+      "track": 42,
+      "code": "decode_error",
+      "detail": "decode error: packet reader: unexpected end of file",
+      "failed_at_ms": 1792540800000
+    }
+  ],
+  "manual": {
+    "state": "idle",
+    "reason": null,
+    "deferred": 0,
+    "remaining": 0,
+    "done": 0,
+    "total": 0,
+    "current_track": null,
+    "fraction": null
+  }
+}

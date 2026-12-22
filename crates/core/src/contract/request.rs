@@ -50,6 +50,8 @@ pub enum CommandResult {
 /// What a command did. Fields that do not apply are left out of the JSON.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Receipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<Box<BackupReport>>,
     /// The audit entry for an irreversible operation, when one was recorded.
     /// Read-only history attribution; unlike `action`, this ID is never undoable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,4 +211,54 @@ pub struct OperationInfo {
     pub class: OperationClass,
     /// The command's `type`.
     pub command: String,
+}
+
+/// Backup version and counts are computed from validated contents. Times are Unix milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupReport {
+    pub version: u32,
+    pub created_at: i64,
+    pub counts: std::collections::BTreeMap<String, u32>,
+    pub matched: u32,
+    pub unmatched: u32,
+    pub skipped_plays: u32,
+    pub skipped_choices: u32,
+    pub matched_loudness: u32,
+    /// Present on inspection. Binds confirmation to both file contents and library matches.
+    pub token: Option<String>,
+    /// Restore only. Use safety:<id> in InspectBackup and RestoreBackup to undo.
+    pub safety_id: Option<String>,
+    pub host: Option<serde_json::Value>,
+    pub missing: Vec<MissingSong>,
+    #[serde(default)]
+    pub skipped_playlists: Vec<SkippedPlaylist>,
+    /// Nonfatal omissions by reason, including in the pre-restore safety copy.
+    #[serde(default)]
+    pub warnings: std::collections::BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MissingSong {
+    pub title: String,
+    pub artist: String,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SkippedPlaylist {
+    pub name: String,
+    pub reason: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingRestore {
+    pub safety_id: String,
+    pub host: serde_json::Value,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SafetyCopy {
+    pub id: String,
+    pub created_at: i64,
+    pub counts: std::collections::BTreeMap<String, u32>,
+    /// Report from the restore that created this safety copy, without private host settings.
+    pub report: BackupReport,
 }

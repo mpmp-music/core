@@ -29,13 +29,19 @@ pub(crate) struct Singleton {
     pub sheet_track: Option<(String, u32, Option<u64>)>,
 }
 
+#[derive(Default)]
+pub(crate) struct SingletonChanges {
+    pub retained: Vec<(String, Vec<TrackId>)>,
+    pub changed: Vec<TrackId>,
+}
+
 /// Reuse only a sole matching whole-file CUE row. Never merge separate identities.
 /// Return active rows whose ownership must be retained when evidence is insufficient.
 pub(crate) fn reclassify_singletons(
     conn: &mut Connection,
     root: RootId,
     paths: &[Singleton],
-) -> Result<Vec<(String, Vec<TrackId>)>> {
+) -> Result<SingletonChanges> {
     const SELECT_TRACKS: &str = r#"
 SELECT id,cue_start,cue_end,cue_sheet,cue_number,available FROM tracks
 WHERE root_id=?1 AND rel_path=?2 AND cue_sheet IS NOT NULL AND cue_sheet<>rel_path
@@ -63,7 +69,7 @@ WHERE id=?1
     let pending = crate::cover::job::PendingTargets::load(&tx)?;
     let root_path: String =
         tx.query_row("SELECT path FROM roots WHERE id=?1", [root.0], |r| r.get(0))?;
-    let mut retained = Vec::new();
+    let mut result = SingletonChanges::default();
     for candidate in paths {
         let path = &candidate.path;
         let legacy: Vec<LegacyCue> = tx
@@ -103,6 +109,7 @@ WHERE id=?1
         if reusable {
             let old = legacy[0].id;
             tx.execute(UPDATE_TRACKS, [old])?;
+            result.changed.push(TrackId(old));
         } else {
             let active: Vec<_> = legacy
                 .iter()
@@ -115,12 +122,12 @@ WHERE id=?1
                 "retaining external CUE identity: whole-file ownership is not proven"
                 );
 
-                retained.push((path.clone(), active));
+                result.retained.push((path.clone(), active));
             }
         }
     }
     tx.commit()?;
-    Ok(retained)
+    Ok(result)
 }
 
 /// A file's row as produced by the scanner.
@@ -141,7 +148,8 @@ pub(crate) struct TrackRecord {
     /// `None`: whatever the row holds.
     pub based_on: Option<(u64, i64)>,
     pub based_on_revision: Option<i64>,
-    pub artists_only: bool,
+    /// An unchanged file read for the person index or the sort/work migration.
+    pub tags_only: bool,
     /// Identity already acquired during the walk; avoids reopening recovery targets.
     pub file_identity: Option<[u64; 2]>,
 }
@@ -168,6 +176,8 @@ pub(crate) struct ScanBatch {
     /// Indexed identities from all roots observed in this scan, including unchanged files.
     pub observed: Arc<crate::cover::job::ScanObservations>,
     pub upserts: Vec<TrackRecord>,
+    /// Provider display paths for stable keys in this batch.
+    pub display_paths: HashMap<String, String>,
     /// Whole-file reads to acknowledge for the CUE supplement cache. A track ID means
     /// the read was only for the supplement and its persisted metadata can be compared.
     pub supplement_reads: HashMap<String, Option<TrackId>>,
@@ -179,6 +189,8 @@ pub(crate) struct ScanBatch {
     pub folder_art: Vec<(TrackId, bool)>,
     /// Files a CUE sheet now cuts into tracks: no longer tracks of their own.
     pub hidden: Vec<TrackId>,
+    /// Pending tag reads that failed, guarded by their scanned metadata revision.
+    pub failed_tags: Vec<(TrackId, i64)>,
 }
 
 impl ScanBatch {
@@ -188,12 +200,14 @@ impl ScanBatch {
             + self.unavailable.len()
             + self.folder_art.len()
             + self.hidden.len()
+            + self.failed_tags.len()
     }
 }
 
 #[derive(Default)]
 pub(crate) struct ScanBatchResult {
     pub confirmed_supplements: Vec<(String, TrackId, i64)>,
+    pub changed_tracks: Vec<TrackId>,
     pub updated: u64,
     pub restored: u64,
 }
@@ -209,7 +223,7 @@ pub(crate) enum WriteCmd {
     /// One batch of scan results for `root_id`; dropped if the root was removed meanwhile.
     Scan {
         root_id: RootId,
-        batch: ScanBatch,
+        batch: Box<ScanBatch>,
         reply: Reply<ScanBatchResult>,
     },
     FinishScan {
@@ -352,7 +366,7 @@ impl Writer {
         storage: &mpmp_storage::StorageBackends,
         allow_migrate: bool,
     ) -> Result<Self> {
-        let (maintenance, _) = schema::prepare(db_path, storage, allow_migrate)?;
+        let (maintenance, _) = schema::prepare_latest(db_path, storage, allow_migrate)?;
         let mut conn = with_busy_timeout(Connection::open(db_path))?;
         maintenance.check(storage)?;
         enable_wal(&conn)?;
@@ -367,6 +381,13 @@ impl Writer {
             &mut conn,
         )?;
         journal::prune(&conn, now_ms())?;
+        // Early schema-5 builds recorded transient provider errors as media
+        // failures. Restore eligibility even if the directory stamp never changes.
+        conn.execute(
+            "DELETE FROM track_loudness_failure WHERE code IN
+             ('rescan_needed','permission_denied','io','open_failed','file_missing','file_changed','not_a_regular_file')",
+            [],
+        )?;
 
         let (tx, rx) = unbounded();
         let watch = damage.clone();
@@ -571,7 +592,7 @@ fn run(
                 batch,
                 reply,
             } => {
-                let result = damage.watch(apply_scan_batch(&mut conn, root_id, batch));
+                let result = damage.watch(apply_scan_batch(&mut conn, root_id, *batch));
                 bump();
                 failures.reply(reply, result);
             }
@@ -723,11 +744,20 @@ THEN cover_revision ELSE NULL END WHERE id = ?1
             .then(|| batch.supplement_reads.get(&record.rel_path))
             .flatten();
         let compare = supplement.copied().flatten();
-        let Some(written) = upsert_track_unchecked(&tx, record, now, compare)? else {
+        let display = batch
+            .display_paths
+            .get(&record.rel_path)
+            .map(String::as_str);
+        let Some(written) = upsert_track_unchecked(&tx, record, now, compare, display)? else {
             continue;
         };
         let (id, revision) = match written {
             TrackWrite::Full(id, revision) => {
+                // Insertion starts at zero. Existing rows may have new tags or a
+                // different file version, even if they kept the same track ID.
+                if revision != 0 {
+                    result.changed_tracks.push(id);
+                }
                 if compare.is_some() {
                     result.updated += 1;
                 }
@@ -743,7 +773,7 @@ THEN cover_revision ELSE NULL END WHERE id = ?1
                 }
                 (row.id, row.revision)
             }
-            TrackWrite::ArtistsOnly => continue,
+            TrackWrite::TagsOnly => continue,
         };
         if supplement.is_some() {
             result
@@ -780,6 +810,18 @@ THEN cover_revision ELSE NULL END WHERE id = ?1
             tx.prepare_cached("UPDATE tracks SET available = 0, hidden = 1 WHERE id = ?1")?;
         for id in &batch.hidden {
             stmt.execute([id.0])?;
+        }
+    }
+    {
+        // Keep failed tracks queued for future scans, but only state 1 awaits its first read.
+        let mut stmt = tx.prepare_cached(
+            "UPDATE tracks SET tags_pending=2 WHERE id=?1 AND root_id=?2
+             AND metadata_revision=?3 AND tags_pending=1",
+        )?;
+        for (id, revision) in batch.failed_tags {
+            if stmt.execute(params![id.0, root_id.0, revision])? != 0 {
+                result.changed_tracks.push(id);
+            }
         }
     }
     schema::refresh_aggregates(&tx)?;
@@ -938,7 +980,7 @@ pub(crate) fn upsert_track(
         return Ok(());
     }
 
-    upsert_track_unchecked(tx, record, now, None).map(drop)
+    upsert_track_unchecked(tx, record, now, None, None).map(drop)
 }
 
 #[derive(Clone, Copy)]
@@ -950,12 +992,14 @@ struct CurrentTrack {
     hidden: bool,
     available: bool,
     folder_art: bool,
+    tags_pending: bool,
+    artists_complete: bool,
 }
 
 enum TrackWrite {
     Full(TrackId, i64),
     Unchanged(CurrentTrack),
-    ArtistsOnly,
+    TagsOnly,
 }
 
 fn upsert_track_unchecked(
@@ -963,71 +1007,85 @@ fn upsert_track_unchecked(
     record: &TrackRecord,
     now: i64,
     compare: Option<TrackId>,
+    display_path: Option<&str>,
 ) -> Result<Option<TrackWrite>> {
     const SELECT_TRACKS: &str = r#"
-SELECT id,metadata_revision,size,mtime_ms,hidden,available,has_folder_art FROM tracks WHERE root_id=?1
+SELECT id,metadata_revision,size,mtime_ms,hidden,available,has_folder_art,tags_pending,
+COALESCE(artists_source IN ('artists_tag','artist_values','cue_performer','legacy_display','none'),0),
+artists_parser_version FROM tracks WHERE root_id=?1
 AND ((?3 IS NULL AND cue_sheet IS NULL AND rel_path=?2) OR (cue_sheet=?3
 AND cue_number=?4)) ORDER BY (hidden=1 AND available=0),id DESC LIMIT
 1
 "#;
 
-    let current =
-        if record.cue.is_none() || record.based_on_revision.is_some() || record.artists_only {
-            tx.prepare_cached(SELECT_TRACKS)?
-                .query_row(
-                    params![
-                        record.root_id.0,
-                        record.rel_path,
-                        record.cue.as_ref().map(|c| &c.sheet),
-                        record.cue.as_ref().map(|c| c.number)
-                    ],
-                    |r| {
-                        Ok(CurrentTrack {
-                            id: TrackId(r.get(0)?),
-                            revision: r.get(1)?,
-                            size: r.get::<_, i64>(2)? as u64,
-                            mtime_ms: r.get(3)?,
-                            hidden: r.get(4)?,
-                            available: r.get(5)?,
-                            folder_art: r.get(6)?,
-                        })
-                    },
-                )
-                .optional()?
-        } else {
-            None
-        };
+    let current = if record.cue.is_none() || record.based_on_revision.is_some() || record.tags_only
+    {
+        tx.prepare_cached(SELECT_TRACKS)?
+            .query_row(
+                params![
+                    record.root_id.0,
+                    record.rel_path,
+                    record.cue.as_ref().map(|c| &c.sheet),
+                    record.cue.as_ref().map(|c| c.number)
+                ],
+                |r| {
+                    Ok(CurrentTrack {
+                        id: TrackId(r.get(0)?),
+                        revision: r.get(1)?,
+                        size: r.get::<_, i64>(2)? as u64,
+                        mtime_ms: r.get(3)?,
+                        hidden: r.get(4)?,
+                        available: r.get(5)?,
+                        folder_art: r.get(6)?,
+                        tags_pending: r.get(7)?,
+                        artists_complete: r.get::<_, bool>(8)?
+                            && r.get::<_, i64>(9)? >= crate::person::PARSER_VERSION,
+                    })
+                },
+            )
+            .optional()?
+    } else {
+        None
+    };
     if let Some(expected) = record.based_on_revision
         && current.is_none_or(|row| row.revision != expected)
     {
         return Ok(None);
     }
-    if record.artists_only {
+    if record.tags_only {
         let Some(row) =
             current.filter(|row| (row.size, row.mtime_ms) == (record.size, record.mtime_ms))
         else {
             return Ok(None);
         };
-        crate::person::replace(
-            tx,
-            row.id.0,
-            &track_artists(&record.meta),
-            crate::person::PARSER_VERSION,
-        )?;
+        if !row.artists_complete && !row.hidden {
+            crate::person::replace(
+                tx,
+                row.id.0,
+                &track_artists(&record.meta),
+                crate::person::PARSER_VERSION,
+            )?;
+        }
+        if row.tags_pending {
+            write_sort_and_work_tags(tx, row.id, &record.meta)?;
+            refresh_musicbrainz_tags(tx, row.id, &record.meta)?;
+        }
+        crate::metadata::artist_tags::replace(tx, row.id, &record.meta)?;
         tx.execute(
             "UPDATE tracks SET metadata_revision=metadata_revision+1 WHERE id=?1",
             [row.id.0],
         )?;
-        return Ok(Some(TrackWrite::ArtistsOnly));
+        return Ok(Some(TrackWrite::TagsOnly));
     }
     let m = &record.meta;
-    let d = Derived::of(m, &record.rel_path);
+    let d = Derived::of(m, display_path.unwrap_or(&record.rel_path));
+    let title = m.title.as_deref().or_else(|| display_path.map(file_stem));
     let rg = &m.replay_gain;
     let duration_ms = m.duration_ms.map(|d| d as i64);
     let tag_encoding = m.tag_encoding.map(|e| e.name());
     let album_key = d.album_key.as_str();
     let metadata = params![
-        m.title,
+        title,
         m.artist,
         m.album,
         m.album_artist,
@@ -1074,6 +1132,16 @@ AND cue_number=?4)) ORDER BY (hidden=1 AND available=0),id DESC LIMIT
             && tags_match(tx, id, &m.tags)?
             && crate::person::matches_stored(tx, id.0, &artists)?
         {
+            let mut row = row;
+            if row.tags_pending {
+                write_sort_and_work_tags(tx, id, m)?;
+                crate::metadata::artist_tags::replace(tx, id, m)?;
+                tx.execute(
+                    "UPDATE tracks SET metadata_revision=metadata_revision+1 WHERE id=?1",
+                    [id.0],
+                )?;
+                row.revision += 1;
+            }
             return Ok(Some(TrackWrite::Unchanged(row)));
         }
     }
@@ -1127,9 +1195,80 @@ AND cue_number=?4)) ORDER BY (hidden=1 AND available=0),id DESC LIMIT
         );
         return Ok(None);
     };
+    write_sort_and_work_tags(tx, id, m)?;
     replace_tags(tx, id.0, &m.tags)?;
     crate::person::replace(tx, id.0, &artists, crate::person::PARSER_VERSION)?;
+    crate::metadata::artist_tags::replace(tx, id, m)?;
     Ok(Some(TrackWrite::Full(id, revision)))
+}
+
+/// Use the stored display text for both regular writes and a migration backfill.
+fn write_sort_and_work_tags(tx: &Transaction<'_>, id: TrackId, m: &TrackMeta) -> Result<()> {
+    use crate::sort_index::sort_key;
+    let (title, path, artist, album, group_artist): (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = tx
+        .prepare_cached(
+            "SELECT title, rel_path, artist, album, album_group_artist FROM tracks WHERE id=?1",
+        )?
+        .query_row([id.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+    let group_sort = m.album_artist_sort.as_deref();
+    let title_sort = sort_key(
+        Some(title.as_deref().unwrap_or_else(|| file_stem(&path))),
+        m.title_sort.as_deref(),
+        false,
+    );
+    let artist_sort = sort_key(artist.as_deref(), m.artist_sort.as_deref(), true);
+    let album_sort = sort_key(album.as_deref(), m.album_sort.as_deref(), false);
+    let group_sort_key = sort_key(group_artist.as_deref(), group_sort, true);
+    let mask = u8::from(m.title_sort.is_some())
+        | (u8::from(m.artist_sort.is_some()) << 1)
+        | (u8::from(m.album_sort.is_some()) << 2)
+        | (u8::from(group_sort.is_some()) << 3);
+    tx.prepare_cached(
+        "UPDATE tracks SET title_sort=?2, artist_sort=?3, album_sort=?4, album_artist_sort=?5,
+                sort_tag_mask=?6, composer=?7, tagged_work=?8, tagged_movement=?9,
+                id3_work=?10, show_movement=?11, tags_pending=0 WHERE id=?1",
+    )?
+    .execute(params![
+        id.0,
+        title_sort,
+        artist_sort,
+        album_sort,
+        group_sort_key,
+        mask,
+        m.composer,
+        m.work,
+        m.movement,
+        m.id3_work,
+        m.show_movement,
+    ])?;
+    Ok(())
+}
+
+fn refresh_musicbrainz_tags(tx: &Transaction<'_>, id: TrackId, m: &TrackMeta) -> Result<()> {
+    use crate::tags::read::musicbrainz_key;
+    const KEYS: &str = "'MUSICBRAINZ_ARTISTID','MUSICBRAINZ_ALBUMARTISTID','MUSICBRAINZ_TRACKID',
+        'MUSICBRAINZ_RELEASETRACKID','MUSICBRAINZ_ALBUMID','MUSICBRAINZ_RELEASEGROUPID','MUSICBRAINZ_WORKID'";
+    tx.prepare_cached(&format!(
+        "DELETE FROM track_tags WHERE track_id=?1 AND key IN ({KEYS})"
+    ))?
+    .execute([id.0])?;
+    let mut add = tx.prepare_cached(
+        "INSERT INTO track_tags(track_id,key,value,value_norm) VALUES (?1,?2,?3,?4)",
+    )?;
+    for (key, value) in &m.tags {
+        if let Some(key) = musicbrainz_key(key) {
+            add.execute(params![id.0, key, value, normalize(value)])?;
+        }
+    }
+    Ok(())
 }
 
 fn track_artists(meta: &TrackMeta) -> Cow<'_, crate::person::ArtistList> {
@@ -1138,6 +1277,7 @@ fn track_artists(meta: &TrackMeta) -> Cow<'_, crate::person::ArtistList> {
         None => Cow::Owned(crate::person::ArtistList::from_tags(
             &meta.tags,
             meta.artist.as_deref(),
+            crate::person::artist_ids(&meta.tags),
         )),
     }
 }

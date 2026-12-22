@@ -2,7 +2,7 @@ use super::*;
 
 pub(crate) fn purge_selection(
     conn: &Connection,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     ids: Option<&[PlaylistId]>,
 ) -> Result<PurgeGuard> {
     let mut selected = match ids {
@@ -21,7 +21,7 @@ pub(crate) fn purge_selection(
             if stored.deleted_at.is_none() {
                 return Err(LibraryError::PurgeChanged);
             }
-            Ok(summarize(conn, counts, stored, true)?.0)
+            Ok(summarize(conn, stats, stored, true)?.0)
         })
         .collect::<Result<_>>()?;
     Ok(PurgeGuard {
@@ -48,23 +48,23 @@ pub(crate) fn purge(
 pub(crate) fn purge_guarded(
     conn: &mut Connection,
     guard: &PurgeGuard,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     meta: ActionMeta<'_>,
     now: i64,
 ) -> Result<Done<u64>> {
-    purge_guarded_with_clock(conn, guard, counts, meta, now, PurgeReviewClock::now)
+    purge_guarded_with_clock(conn, guard, stats, meta, now, PurgeReviewClock::now)
 }
 
 pub(crate) fn purge_guarded_with_clock(
     conn: &mut Connection,
     guard: &PurgeGuard,
-    counts: &Counts<'_>,
+    stats: &StatsSnapshot<'_>,
     meta: ActionMeta<'_>,
     now: i64,
     clock: impl FnOnce() -> PurgeReviewClock,
 ) -> Result<Done<u64>> {
     let ids: Vec<_> = guard.playlists.iter().map(|p| p.id).collect();
-    purge_impl(conn, Some(&ids), meta, now, Some((guard, counts)), clock)
+    purge_impl(conn, Some(&ids), meta, now, Some((guard, stats)), clock)
 }
 
 fn purge_impl(
@@ -72,14 +72,14 @@ fn purge_impl(
     ids: Option<&[PlaylistId]>,
     meta: ActionMeta<'_>,
     now: i64,
-    guard: Option<(&PurgeGuard, &Counts<'_>)>,
+    guard: Option<(&PurgeGuard, &StatsSnapshot<'_>)>,
     clock: impl FnOnce() -> PurgeReviewClock,
 ) -> Result<Done<u64>> {
     let tx = conn.transaction()?;
-    if let Some((expected, counts)) = guard {
+    if let Some((expected, stats)) = guard {
         let current = purge_selection(
             &tx,
-            counts,
+            stats,
             if expected.all || expected.trash.is_some() {
                 None
             } else {

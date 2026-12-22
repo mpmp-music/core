@@ -97,9 +97,9 @@ fn integrity_guard_detects_undeclared_and_missing_frozen_directories() {
         std::fs::create_dir(root.path().join(set)).unwrap();
     }
     assert_eq!(frozen_sets(root.path()), expected);
-    std::fs::create_dir(root.path().join("v1.1")).unwrap();
+    std::fs::create_dir(root.path().join("v99.0")).unwrap();
     assert_ne!(frozen_sets(root.path()), expected);
-    std::fs::remove_dir(root.path().join("v1.1")).unwrap();
+    std::fs::remove_dir(root.path().join("v99.0")).unwrap();
     std::fs::remove_dir(root.path().join(super::FROZEN_SETS[0])).unwrap();
     assert_ne!(frozen_sets(root.path()), expected);
 }

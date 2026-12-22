@@ -1,0 +1,9 @@
+{
+  "request_id": 57,
+  "idempotency_key": null,
+  "command": {
+    "type": "library.set_album_work_grouping",
+    "album": "miren dalen\u001fkites of brass",
+    "mode": "off"
+  }
+}

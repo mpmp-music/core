@@ -77,7 +77,7 @@ pub const CONTRACT_VERSION: u32 = 1;
 
 /// Additive API changes since the complete API 1.0 baseline.
 /// Snapshot.features lists all negotiated capabilities (docs/api-v1-changes.md).
-pub const CONTRACT_MINOR: u32 = 0;
+pub const CONTRACT_MINOR: u32 = 2;
 
 /// Most rows of full tracks in one page (`Tracks`, `PlaylistItems`, `QueuePage`,
 /// `History`, `Search`).
@@ -234,7 +234,9 @@ mod cover;
 mod error;
 mod event;
 mod job;
+mod loudness;
 mod media;
+mod metadata;
 mod origin;
 mod output;
 mod permission;
@@ -247,8 +249,8 @@ mod track_query;
 
 pub use self::{
     action::*, catalog::*, command::*, command_spec::*, cover::*, error::*, event::*, job::*,
-    media::*, origin::*, output::*, permission::*, query::*, request::*, schema::*, signal::*,
-    state::*, track_query::*,
+    loudness::*, media::*, metadata::*, origin::*, output::*, permission::*, query::*, request::*,
+    schema::*, signal::*, state::*, track_query::*,
 };
 
 #[cfg(test)]

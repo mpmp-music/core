@@ -49,6 +49,7 @@ impl Actor {
                 .retryable());
             }
             let path = self.catalog.root_location(root)?.unwrap_or_default();
+            self.cancel_root_metadata(root);
             let removed = self.catalog.remove_root(root, origin, grant)?;
             receipt.root = Some(root);
             receipt.action = removed.action;
@@ -81,6 +82,13 @@ impl Actor {
             true
         };
         Ok(changed)
+    }
+
+    pub(in crate::actor) fn album_work_grouping_changed(&mut self) {
+        if self.refresh_loaded_tracks() {
+            self.emit_state();
+        }
+        self.emit(Event::LibraryChanged);
     }
 
     pub(in crate::actor) fn command_set_rating(
@@ -201,6 +209,9 @@ impl Actor {
                 None => self.catalog.undo_action(action, origin, grant)?,
             };
             receipt.action = Some(undone.action);
+            if undone.albums {
+                self.album_work_grouping_changed();
+            }
             if !undone.tracks.is_empty() {
                 self.emit(Event::TracksChanged {
                     tracks: undone.tracks,
@@ -262,6 +273,7 @@ impl Actor {
                 self.emit(Event::ActionsChanged);
             }
             let deadline = Instant::now() + ROOT_DRAIN_TIMEOUT;
+            self.cancel_root_metadata(root);
             let changed = self.catalog.suspend_root(root)?;
             let uses_root = self
                 .playback
@@ -274,8 +286,8 @@ impl Actor {
                 .any(|i| i.track.root == root);
             if uses_root {
                 self.remember_pause_anchor();
-                let (frozen, thread) = self.engine.freeze_output_detached();
-                self.engine_events = self.engine.events();
+                let (frozen, thread) = self.engine.freeze_queue_detached();
+                self.engine_events = self.engine.queue_events();
                 self.reduce_frozen_inner(frozen, self.playback.state, false);
                 let position = self
                     .position()
@@ -402,6 +414,7 @@ impl Actor {
             self.emit(Event::TracksChanged {
                 tracks: vec![track],
             });
+            self.emit(Event::PlaylistsChanged { playlists: vec![] });
             self.emit(Event::LibraryChanged);
             if let Ok(job) = self.start_scan(Some(origin.clone())) {
                 receipt.job = Some(job);

@@ -1,0 +1,38 @@
+{
+  "type": "artist_image",
+  "image": {
+    "type": "photo",
+    "revision": "r-photo",
+    "width": 600,
+    "height": 800,
+    "provider": "example",
+    "attribution": {
+      "title": "Miren",
+      "author": "Lee Example",
+      "credit": "Photo by Lee Example",
+      "source_url": "https://example.org/photo",
+      "license": "CC BY 4.0",
+      "version": "4.0",
+      "jurisdiction": null,
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "pd_basis": null,
+      "notices": [
+        "Photo credit retained"
+      ],
+      "changes": [
+        "Scaled"
+      ]
+    }
+  },
+  "status": {
+    "mode": "pin",
+    "revision": "r-artist-choice",
+    "state": "ready",
+    "job": null,
+    "stage": null,
+    "provider": "example",
+    "updated_at_ms": null,
+    "retry_at_ms": null,
+    "error": null
+  }
+}

@@ -11,12 +11,13 @@ use std::collections::HashMap;
 
 use super::convert::{
     action_summary, album_summary, artist_summary, artist_view_value, contract_value, cover_change,
-    cover_preview, lib_field, lib_filter, library_ids, placeholder, sat_u32, track_info,
-    track_query,
+    cover_preview, lib_field, lib_filter, library_ids, placeholder, sat_u32, search_fields_value,
+    track_info, track_query,
 };
 use super::errors::{album_not_found, library_error, playlist_not_found};
 use super::library::{check_cover_tracks, check_tag_tracks, tag_changes, tag_results};
 use super::playlists::{playlist_error, playlist_summary};
+use crate::contract::{Section, SectionList};
 
 pub(super) trait RunQuery {
     fn run_query(&self, query: &Query) -> Result<QueryResult, ContractError>;
@@ -48,6 +49,81 @@ impl RunQuery for Library {
 
     fn run_query(&self, query: &Query) -> Result<QueryResult, ContractError> {
         Ok(match query {
+            Query::Sections {
+                list,
+                sort,
+                filter,
+                artist_view,
+            } => {
+                let library_sort = album_sort(*sort, "sort")?;
+                if filter.is_some() && matches!(list, SectionList::Albums | SectionList::Artists) {
+                    return Err(section_input(
+                        "filter",
+                        "only track sections accept a filter",
+                    ));
+                }
+                if artist_view.is_some()
+                    && matches!(list, SectionList::Albums | SectionList::Tracks)
+                {
+                    return Err(section_input(
+                        "artist_view",
+                        "only artist sections accept an artist view",
+                    ));
+                }
+                let sections = match list {
+                    SectionList::Albums => self.album_sections(library_sort),
+                    SectionList::Tracks => {
+                        let field = match sort {
+                            AlbumSort::Title | AlbumSort::TitleDesc => {
+                                Some(mpmp_library::Field::Title)
+                            }
+                            AlbumSort::Artist | AlbumSort::ArtistDesc => {
+                                Some(mpmp_library::Field::Artist)
+                            }
+                            _ => None,
+                        };
+                        let query = mpmp_library::TrackQuery {
+                            filter: filter
+                                .as_ref()
+                                .map(|filter| lib_filter(filter, "filter"))
+                                .transpose()?
+                                .unwrap_or_default(),
+                            sort: field
+                                .into_iter()
+                                .map(|field| mpmp_library::SortKey {
+                                    field,
+                                    descending: matches!(
+                                        sort,
+                                        AlbumSort::TitleDesc | AlbumSort::ArtistDesc
+                                    ),
+                                })
+                                .collect(),
+                        };
+                        self.track_sections(&query)
+                    }
+                    SectionList::Artists => {
+                        if *sort != AlbumSort::Artist {
+                            return Err(section_input("sort", "artists use ascending name order"));
+                        }
+                        self.artist_sections(artist_view_value(*artist_view, "artist_view")?)
+                    }
+                    SectionList::Unknown => {
+                        return Err(
+                            ContractError::unknown_variant("section list").with_field("list")
+                        );
+                    }
+                }
+                .map_err(library_error)?;
+                QueryResult::Sections {
+                    sections: sections
+                        .into_iter()
+                        .map(|section| Section {
+                            key: section.key,
+                            offset: sat_u32(section.offset),
+                        })
+                        .collect(),
+                }
+            }
             Query::CoverEditPreview { tracks, change } => {
                 check_cover_tracks(tracks)?;
                 let change = cover_change(change)?;
@@ -83,6 +159,7 @@ impl RunQuery for Library {
                 artist_view,
                 text,
                 kind,
+                fields,
                 offset,
                 limit,
             } => {
@@ -105,11 +182,12 @@ impl RunQuery for Library {
                     }
                 };
                 let found = self
-                    .search_page_view(
+                    .search_page_with_fields(
                         text,
                         kind,
                         Page::new(*offset, *limit),
                         artist_view_value(*artist_view, "artist_view")?,
+                        search_fields_value(*fields, "fields")?,
                     )
                     .map_err(library_error)?;
                 let ids: Vec<_> = found.tracks.iter().map(|t| t.id).collect();
@@ -161,6 +239,25 @@ impl RunQuery for Library {
                     .albums(album_sort(*sort, "sort")?, Page::new(*offset, *limit))
                     .map_err(library_error)?;
                 albums_page(paged, *offset)
+            }
+            Query::ArtistCover {
+                view,
+                name,
+                exclude,
+            } => {
+                let view = artist_view_value(*view, "view")?;
+                if name.len() > contract::MAX_ARTIST_NAME_BYTES {
+                    return Err(ContractError::invalid(
+                        ErrorCode::OutOfRange,
+                        "artist name too long",
+                    )
+                    .with_field("name"));
+                }
+                let cover = self
+                    .artist_cover(view, name, &library_ids(exclude))
+                    .map_err(library_error)?;
+                let (album, track) = cover.map(|(key, id)| (key.0, TrackId(id.0))).unzip();
+                QueryResult::ArtistCover { album, track }
             }
             Query::ArtistAlbums {
                 view,
@@ -399,6 +496,54 @@ impl RunQuery for Library {
                     total,
                 }
             }
+            Query::LoudnessNeeded { list } => {
+                let needed = match list {
+                    contract::LoudnessList::Library => self.library_loudness_needed(),
+                    contract::LoudnessList::Context { context } => match context {
+                        contract::PlayContext::Album { key } => {
+                            let needed = self
+                                .album_loudness_needed(&AlbumKey(key.clone()))
+                                .map_err(library_error)?
+                                .ok_or_else(|| album_not_found(key))?;
+                            return Ok(QueryResult::LoudnessNeeded { needed });
+                        }
+                        contract::PlayContext::Playlist { playlist, .. } => {
+                            let needed = self
+                                .playlist_loudness_needed(mpmp_library::PlaylistId(playlist.0))
+                                .map_err(|error| playlist_error(error, *playlist))?;
+                            return Ok(QueryResult::LoudnessNeeded { needed });
+                        }
+                        contract::PlayContext::Search { text, fields } => self
+                            .search_loudness_needed_with_fields(
+                                text,
+                                search_fields_value(*fields, "list.context.fields")?,
+                            ),
+                        contract::PlayContext::Tracks { tracks } => {
+                            self.tracks_loudness_needed(&library_ids(tracks))
+                        }
+                        contract::PlayContext::Query { query } => {
+                            self.query_loudness_needed(&track_query(query, "list.context.query")?)
+                        }
+                        _ => {
+                            return Err(ContractError::unknown_variant("play context")
+                                .with_field("list.context"));
+                        }
+                    },
+                    contract::LoudnessList::Queue => {
+                        return Err(ContractError::invalid(
+                            ErrorCode::InvalidRequest,
+                            "queue queries are answered by core",
+                        ));
+                    }
+                    _ => {
+                        return Err(
+                            ContractError::unknown_variant("loudness list").with_field("list")
+                        );
+                    }
+                }
+                .map_err(library_error)?;
+                QueryResult::LoudnessNeeded { needed }
+            }
             Query::Snapshot | Query::QueuePage { .. } => {
                 return Err(ContractError::invalid(
                     ErrorCode::InvalidRequest,
@@ -437,4 +582,8 @@ fn album_sort(sort: AlbumSort, path: &str) -> Result<mpmp_library::AlbumSort, Co
         AlbumSort::RecentlyAdded => mpmp_library::AlbumSort::RecentlyAdded,
         _ => return Err(ContractError::unknown_variant("album sort").with_field(path)),
     })
+}
+
+fn section_input(field: &str, message: &str) -> ContractError {
+    ContractError::invalid(ErrorCode::InvalidRequest, message).with_field(field)
 }

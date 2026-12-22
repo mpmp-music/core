@@ -14,7 +14,7 @@ pub(crate) mod fixtures {
     use crate::tags::read::TrackMeta;
     use crate::{
         ActionMeta, AlbumKey, AlbumSort, Done, EndedReason, Library, Page, PlayEvent, RootId,
-        SearchResults, TrackId, VARIOUS_ARTISTS,
+        SearchFields, SearchResults, TrackId, VARIOUS_ARTISTS,
     };
 
     /// The origin tests act as.
@@ -62,7 +62,7 @@ pub(crate) mod fixtures {
             cue: None,
             based_on: None,
             based_on_revision: None,
-            artists_only: false,
+            tags_only: false,
             file_identity: None,
         }
     }
@@ -79,7 +79,7 @@ pub(crate) mod fixtures {
             .writer
             .call(|reply| WriteCmd::Scan {
                 root_id,
-                batch,
+                batch: Box::new(batch),
                 reply,
             })
             .unwrap();
@@ -206,7 +206,7 @@ pub(crate) mod fixtures {
 
     /// Inserts `rows` synthetic tracks through the writer, runs a fixed set of searches and
     /// returns the worst best-of-three search latency.
-    fn search_latency(rows: usize) -> Duration {
+    fn search_latency(rows: usize, scopes: &[SearchFields]) -> Duration {
         let f = fixture();
         let lib = &f.lib;
         let mut rng = Lcg(42);
@@ -247,31 +247,51 @@ pub(crate) mod fixtures {
             "s",
         ];
         let mut worst = Duration::ZERO;
-        for query in queries {
-            // Warm once, then take the best of three (the box is shared).
-            lib.search(query, 50).unwrap();
-            let mut best = Duration::MAX;
-            let mut counts = (0, 0, 0);
-            for _ in 0..3 {
-                let t = Instant::now();
-                let results = lib.search(query, 50).unwrap();
-                best = best.min(t.elapsed());
-                counts = (
-                    results.tracks.len(),
-                    results.albums.len(),
-                    results.artists.len(),
+        for &fields in scopes {
+            let search = |text| {
+                lib.search_page_with_fields(
+                    text,
+                    None,
+                    Page::new(0, 50),
+                    crate::ArtistView::AlbumGroup,
+                    fields,
+                )
+                .unwrap()
+            };
+            let mut scope_worst = Duration::ZERO;
+            for query in queries {
+                // Warm once, then take the best of three (the box is shared).
+                search(query);
+                let mut best = Duration::MAX;
+                let mut counts = (0, 0, 0);
+                for _ in 0..3 {
+                    let t = Instant::now();
+                    let results = search(query);
+                    best = best.min(t.elapsed());
+                    counts = (
+                        results.tracks.len(),
+                        results.albums.len(),
+                        results.artists.len(),
+                    );
+                }
+                eprintln!(
+                    "search {fields:?} {query:?}: {best:.2?} (tracks/albums/artists {counts:?})"
                 );
+                let rare = matches!(query, "zzzz" | "星月海");
+                if fields == SearchFields::Names && matches!(query, "album 99" | "pop") {
+                    assert_eq!(counts.0, 0, "unexpected names match for {query:?}");
+                } else {
+                    assert!(rare || counts.0 > 0, "no tracks for {query:?}");
+                }
+                scope_worst = scope_worst.max(best);
             }
-            eprintln!("search {query:?}: {best:.2?} (tracks/albums/artists {counts:?})");
-            let rare = matches!(query, "zzzz" | "星月海");
-            assert!(rare || counts.0 > 0, "no tracks for {query:?}");
-            worst = worst.max(best);
+            eprintln!("worst search {fields:?}: {scope_worst:.2?}");
+            worst = worst.max(scope_worst);
         }
         let t = Instant::now();
         let albums = lib.albums(AlbumSort::Title, Page::new(0, 100)).unwrap();
         assert_eq!(albums.items.len(), 100.min(rows / 10));
         eprintln!("albums page: {:.2?}", t.elapsed());
-        eprintln!("worst search: {worst:.2?}");
         worst
     }
 
@@ -370,3 +390,6 @@ mod person;
 pub(crate) mod storage_adapter;
 
 mod storage_boundary;
+
+#[cfg(feature = "desktop-fs")]
+mod sort_index;

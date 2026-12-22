@@ -1,0 +1,10 @@
+{
+  "request_id": 126,
+  "idempotency_key": null,
+  "command": {
+    "type": "restore_backup",
+    "path": "/music/collection.mpmpbackup",
+    "expected": "preview",
+    "host": {}
+  }
+}

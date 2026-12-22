@@ -1,0 +1,7 @@
+{
+  "request_id": 87,
+  "idempotency_key": null,
+  "command": {
+    "type": "pause_loudness"
+  }
+}

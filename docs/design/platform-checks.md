@@ -34,7 +34,7 @@ Check shutdown with active jobs, outstanding reads, and queued writes. After a s
 
 For whole-file tracks supplemented by a CUE sheet, compare track IDs, metadata revisions, and tags across a close, reopen, and unchanged scan. Removing the entire sheet while closed can leave old supplemental values until the audio is reread.
 
-Automatic measurement should finish in the background, avoid tight retry loops on bad files, and reuse valid statistics after restart. Repeated waveform requests should avoid decoding the same version again. Record real output, file durability, and device recovery separately for Linux, macOS, and Windows. A full Android app is still pending.
+Automatic measurement should finish in the background, avoid tight retry loops on bad files, and reuse valid statistics after restart. Repeated waveform requests should avoid decoding the same version again. Record real output, file durability, and device recovery separately for Linux, macOS, and Windows. [mpmp for Android](https://github.com/mpmp-music/android) is tested on Android devices from its own repository. Results from desktop systems do not cover it.
 
 For gapless playback, use the existing synthetic signals in the core repository and start at low volume.
 

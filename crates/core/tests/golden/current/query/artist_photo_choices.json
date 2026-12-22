@@ -1,0 +1,6 @@
+{
+  "type": "artist_photo_choices",
+  "offset": 0,
+  "limit": 10,
+  "view": "person"
+}

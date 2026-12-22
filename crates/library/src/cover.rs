@@ -9,7 +9,9 @@ pub(crate) mod thumbnail;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use mpmp_storage::{LibraryStorage, SiblingFiles};
 
 use lofty::config::ParseOptions;
 use lofty::file::TaggedFileExt;
@@ -34,7 +36,10 @@ pub(crate) const MAX_COVER_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TAG_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(crate) fn bounded_image(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let file = File::open(path)?;
+    bounded_image_from(File::open(path)?)
+}
+
+fn bounded_image_from(file: File) -> io::Result<Option<Vec<u8>>> {
     if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_COVER_BYTES {
         return Ok(None);
     }
@@ -137,24 +142,63 @@ pub(crate) fn read_cover(path: &Path) -> io::Result<Option<CoverArt>> {
     read_cover_with(path, embedded_cover)
 }
 
-type Embedded = Result<Option<CoverArt>, Box<dyn std::error::Error>>;
-
 fn read_cover_with(
     path: &Path,
     embedded: impl Fn(&Path) -> Embedded,
 ) -> io::Result<Option<CoverArt>> {
+    read_cover_via(path, embedded, || {
+        path.parent()
+            .map(folder_cover)
+            .transpose()
+            .map(Option::flatten)
+    })
+}
+
+pub(crate) fn read_cover_in(
+    storage: &dyn LibraryStorage,
+    path: &Path,
+) -> io::Result<Option<CoverArt>> {
+    let Some(siblings) = storage.sibling_files(path)? else {
+        return read_cover(path);
+    };
+    read_cover_via(
+        path,
+        |path| embedded_in(storage, path),
+        || {
+            let Some(candidate) = provider_candidate(&siblings) else {
+                return Ok(None);
+            };
+            candidate.read(Some(storage))
+        },
+    )
+}
+
+pub(crate) fn embedded_in(storage: &dyn LibraryStorage, path: &Path) -> Embedded {
+    let file = storage.open_regular(path, false)?.file;
+    embedded_selected_from(file, false, false)
+}
+
+type Embedded = Result<Option<CoverArt>, Box<dyn std::error::Error>>;
+
+pub(crate) fn try_embedded(path: &Path, embedded: impl FnOnce() -> Embedded) -> Embedded {
     // Tag parsers see arbitrary bytes; a panic must not reach the caller (as in scanning).
-    let result = panic::catch_unwind(AssertUnwindSafe(|| embedded(path)))
+    let result = panic::catch_unwind(AssertUnwindSafe(embedded))
         .unwrap_or_else(|_| Err("tag reader panicked".into()));
-    match result {
-        Ok(Some(cover)) => return Ok(Some(cover)),
-        Ok(None) => {}
-        Err(err) => tracing::debug!(%err, path = %path.display(), "no embedded cover"),
+    if let Err(err) = &result {
+        tracing::debug!(%err, path = %path.display(), "no embedded cover");
     }
-    match path.parent() {
-        Some(dir) => folder_cover(dir),
-        None => Ok(None),
+    result
+}
+
+fn read_cover_via(
+    path: &Path,
+    embedded: impl FnOnce(&Path) -> Embedded,
+    folder: impl FnOnce() -> io::Result<Option<CoverArt>>,
+) -> io::Result<Option<CoverArt>> {
+    if let Ok(Some(cover)) = try_embedded(path, || embedded(path)) {
+        return Ok(Some(cover));
     }
+    folder()
 }
 
 pub(crate) fn embedded_cover(path: &Path) -> Embedded {
@@ -169,7 +213,10 @@ pub(crate) fn fallback_cover(path: &Path, all_covr: bool) -> Embedded {
 }
 
 fn embedded_selected(path: &Path, remove_front: bool, all_covr: bool) -> Embedded {
-    let file = File::open(path)?;
+    embedded_selected_from(File::open(path)?, remove_front, all_covr)
+}
+
+fn embedded_selected_from(file: File, remove_front: bool, all_covr: bool) -> Embedded {
     if !file.metadata()?.is_file() {
         return Ok(None);
     }
@@ -205,6 +252,51 @@ fn embedded_selected(path: &Path, remove_front: bool, all_covr: bool) -> Embedde
 
 /// The best-ranked cover image file in `dir`; `None` if there is none or `dir` is gone.
 pub(crate) fn folder_cover(dir: &Path) -> io::Result<Option<CoverArt>> {
+    match local_candidate(dir)? {
+        Some(candidate) => candidate.read(None),
+        None => Ok(None),
+    }
+}
+
+pub(crate) struct FolderCandidate {
+    pub path: PathBuf,
+    name: String,
+}
+
+impl FolderCandidate {
+    pub(crate) fn read(
+        &self,
+        provider: Option<&dyn LibraryStorage>,
+    ) -> io::Result<Option<CoverArt>> {
+        let data = match provider {
+            Some(storage) => bounded_image_from(
+                storage
+                    .open_regular(&self.path, false)
+                    .map_err(io::Error::other)?
+                    .file,
+            )?,
+            None => bounded_image(&self.path)?,
+        };
+        Ok(data.map(|data| CoverArt {
+            mime: actual_mime(&data, mime_for_extension(&self.name)).to_owned(),
+            data,
+        }))
+    }
+}
+
+pub(crate) fn provider_candidate(siblings: &SiblingFiles) -> Option<FolderCandidate> {
+    siblings
+        .files
+        .iter()
+        .filter_map(|(name, path)| Some((cover_rank(name)?, name, path)))
+        .min()
+        .map(|(_, name, path)| FolderCandidate {
+            path: path.clone(),
+            name: name.clone(),
+        })
+}
+
+pub(crate) fn local_candidate(dir: &Path) -> io::Result<Option<FolderCandidate>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -223,15 +315,9 @@ pub(crate) fn folder_cover(dir: &Path) -> io::Result<Option<CoverArt>> {
             best = Some((rank, name));
         }
     }
-    let Some((_, name)) = best else {
-        return Ok(None);
-    };
-    let Some(data) = bounded_image(&dir.join(&name))? else {
-        return Ok(None);
-    };
-    Ok(Some(CoverArt {
-        mime: actual_mime(&data, mime_for_extension(&name)).to_owned(),
-        data,
+    Ok(best.map(|(_, name)| FolderCandidate {
+        path: dir.join(&name),
+        name,
     }))
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::contract::{Filter, QueueContextInfo, QueueContextKind};
 use crate::gain;
 
 pub(super) struct Subscriber {
@@ -31,6 +32,15 @@ fn send_resync(sub: &mut Subscriber, seq: u64, snapshot: Option<&Snapshot>) -> b
 }
 
 impl Actor {
+    pub(super) fn output_latency_info(&self) -> Option<crate::contract::OutputLatencyInfo> {
+        let latency = self.engine.output_latency()?;
+        Some(crate::contract::OutputLatencyInfo {
+            ms: latency.duration.as_secs_f64() * 1_000.0,
+            estimated: latency.estimated,
+            buffer_frames: latency.buffer_frames,
+        })
+    }
+
     /// Notes what a failure tells of core's data (`Snapshot.problems`).
     pub(super) fn note(&mut self, error: &ContractError) {
         if error.code == ErrorCode::LibraryDamaged {
@@ -141,10 +151,56 @@ impl Actor {
         });
     }
 
+    fn queue_context(&self) -> Option<QueueContextInfo> {
+        let revision = self.playback.queue.revision();
+        let mut cached = self.publication.queue_context.borrow_mut();
+        if let Some((_, context)) = cached.as_ref().filter(|(rev, _)| *rev == revision) {
+            return context.clone();
+        }
+        let context = self.playback.queue.context().and_then(|context| {
+            let (kind, label) = match context {
+                PlayContext::Album { .. } => (
+                    QueueContextKind::Album,
+                    self.catalog.play_context_label(context),
+                ),
+                PlayContext::Playlist { .. } => (
+                    QueueContextKind::Playlist,
+                    self.catalog.play_context_label(context),
+                ),
+                PlayContext::Query { query } if query.filter == Filter::All => {
+                    (QueueContextKind::AllTracks, None)
+                }
+                PlayContext::Query { .. } => (QueueContextKind::Query, None),
+                PlayContext::Search { text, .. } => (QueueContextKind::Search, Some(text.clone())),
+                PlayContext::Tracks { .. } => (QueueContextKind::Tracks, None),
+                PlayContext::Unknown => return None,
+            };
+            Some(QueueContextInfo { kind, label })
+        });
+        *cached = Some((revision, context.clone()));
+        context
+    }
+
     pub(super) fn queue_summary(&self) -> QueueSummary {
+        let natural_next_entry = self.playback.queue.upcoming();
+        // failed_next remembers failed opens across replans, in discovery order.
+        // Only the contiguous prefix of the current plan will actually be passed.
+        let mut failed_upcoming = Vec::new();
+        let mut candidate = natural_next_entry;
+        while let Some(entry) = candidate {
+            if !self.playback.failed_next.contains(&entry)
+                || failed_upcoming.len() == MAX_CONSECUTIVE_FAILURES
+                || failed_upcoming.contains(&entry)
+            {
+                break;
+            }
+            failed_upcoming.push(entry);
+            candidate = self.playback.queue.next_after(Some(entry));
+        }
         QueueSummary {
+            failed_upcoming,
             next_entry: self.playback.queue.skip_target(),
-            natural_next_entry: self.playback.queue.upcoming(),
+            natural_next_entry,
             revision: self.playback.queue.revision(),
             entry_count: u32::try_from(self.playback.queue.len()).unwrap_or(u32::MAX),
             current_index: self
@@ -152,6 +208,7 @@ impl Actor {
                 .queue
                 .current_index()
                 .map(|i| u32::try_from(i).unwrap_or(u32::MAX)),
+            context: self.queue_context(),
         }
     }
 
@@ -159,7 +216,7 @@ impl Actor {
     pub(super) fn announce_queue(&mut self) {
         let queue = self.queue_summary();
         if queue != self.publication.announced_queue {
-            self.publication.announced_queue = queue;
+            self.publication.announced_queue = queue.clone();
             self.emit(Event::QueueChanged { queue });
         }
     }
@@ -189,9 +246,10 @@ impl Actor {
                     signal_path: None,
                 }),
         };
-        Snapshot {
+        let now_ms = self.now_ms();
+        let mut snapshot = Snapshot {
             seq: self.publication.state_seq,
-            now_ms: self.now_ms(),
+            now_ms,
             state: self.playback.state,
             current,
             position: self.snapshot_position(),
@@ -204,13 +262,37 @@ impl Actor {
                 muted: self.audio.muted,
                 volume_mode: VolumeMode::Software,
                 replay_gain: self.audio.replay_gain,
+                loudness_policy: Some(self.audio.loudness_policy),
                 output: Some(self.output.output_settings.clone()),
             },
-            playback_limits: Some(self.playback_limits_info()),
+            playback_limits: Some(self.playback_limits_info(now_ms)),
             output: Some(self.output_state()),
             problems: self.problems.clone(),
-            ..empty_snapshot(self.catalog.storage_write_capabilities())
+            ..empty_snapshot(
+                self.catalog.storage_write_capabilities(),
+                self.catalog.sort_index_and_works(),
+            )
+        };
+        if self.catalog.metadata_store().is_some() {
+            snapshot.features.extend(
+                [
+                    "playback_lyrics",
+                    "lyrics_offset",
+                    "metadata_providers",
+                    "metadata_candidate_preview",
+                    "artist_images",
+                    "metadata_custom_files",
+                    "backup_restore",
+                ]
+                .map(String::from),
+            );
+            if self.metadata.shared.online {
+                snapshot.features.push("online_lyrics".into());
+                snapshot.features.push("online_artist_images".into());
+                snapshot.features.push("artist_photo_backlog".into());
+            }
         }
+        snapshot
     }
 
     /// Publishes the snapshot for queries. The queue list is rebuilt only when it changed.
@@ -230,6 +312,7 @@ impl Actor {
         self.published.store(Arc::new(Published {
             snapshot: self.snapshot(),
             queue: Arc::clone(&self.published_queue.1),
+            sleep_deadline: self.limits.sleep_deadline,
         }));
     }
 
@@ -260,6 +343,9 @@ impl Actor {
     }
 
     pub(super) fn emit_as(&mut self, origin: Option<Origin>, event: Event) {
+        if let Event::CoversChanged { tracks, .. } | Event::TracksChanged { tracks } = &event {
+            self.metadata.shared.artist_images.retry_covers(tracks);
+        }
         if let Event::TracksChanged { tracks } = &event
             && self
                 .current_track()

@@ -16,7 +16,7 @@ use crate::db::writer::now_ms;
 
 use crate::text::{SearchQuery, normalize};
 
-use crate::types::{Page, Track, TrackId};
+use crate::types::{Page, SearchFields, Track, TrackId};
 
 use crate::{LibraryError, Result, db::reads};
 
@@ -208,6 +208,31 @@ impl TrackQuery {
     }
 }
 
+/// The best gain data available for a track's scanned version.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GainData {
+    Measured,
+    Failed,
+    Tags,
+    #[default]
+    None,
+}
+
+impl rusqlite::types::FromSql for GainData {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        match value.as_str()? {
+            "measured" => Ok(Self::Measured),
+            "failed" => Ok(Self::Failed),
+            "tags" => Ok(Self::Tags),
+            "none" => Ok(Self::None),
+            value => Err(rusqlite::types::FromSqlError::Other(
+                format!("invalid gain data state: {value}").into(),
+            )),
+        }
+    }
+}
+
 /// A track with its statistics, user data and requested tags.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackRow {
@@ -218,6 +243,7 @@ pub struct TrackRow {
     pub first_played_at: Option<i64>,
     pub rating: Option<u8>,
     pub loved: bool,
+    pub gain_data: GainData,
     /// Requested tags (upper-case keys) that the track has, all values in file order.
     pub tags: BTreeMap<String, Vec<String>>,
 }
@@ -322,7 +348,7 @@ pub(crate) fn ids(
 }
 
 fn select_ids(conn: &Connection, c: &Compiled, offset: u64, limit: u64) -> Result<Vec<TrackId>> {
-    let text = c.select_sql();
+    let text = c.select_sql("t.id");
     let mut params = c.select_params();
     params.push(SqlValue::Integer(clamp(limit)));
     params.push(SqlValue::Integer(clamp(offset)));
@@ -332,6 +358,23 @@ fn select_ids(conn: &Connection, c: &Compiled, offset: u64, limit: u64) -> Resul
             Ok(TrackId(row.get(0)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Cover candidates within the ordered prefix, including its non-artwork rows in the limit.
+pub(crate) fn cover_tracks(
+    conn: &Connection,
+    query: &TrackQuery,
+    limit: u64,
+) -> Result<Vec<TrackId>> {
+    let c = Compiled::new(query)?;
+    let text = c.select_sql(
+        "t.id, CASE WHEN t.available = 1 AND (t.has_embedded_art OR t.has_folder_art)
+                    THEN t.album_key END",
+    );
+    let mut params = c.select_params();
+    params.extend([SqlValue::Integer(clamp(limit)), SqlValue::Integer(0)]);
+    let mut stmt = conn.prepare(&text)?;
+    reads::representative_covers(stmt.query(params_from_iter(params.iter()))?)
 }
 
 /// Whether the filter compares with [`Value::DaysAgo`], so its result changes with time.
@@ -418,6 +461,63 @@ fn clamp(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+pub(crate) fn loudness_needed(
+    conn: &Connection,
+    query: &TrackQuery,
+    limit: Option<u32>,
+) -> Result<bool> {
+    let c = Compiled::new(query)?;
+    let Some(limit) = limit else {
+        return loudness_needed_where(conn, c.count_joins, &c.cond, c.where_params);
+    };
+    let mut params = c.select_params();
+    params.extend([SqlValue::Integer(i64::from(limit)), SqlValue::Integer(0)]);
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM ({}) page JOIN track_gain_data g ON g.track_id=page.id
+         WHERE g.state='none'
+             AND NOT EXISTS (SELECT 1 FROM track_loudness_failure f WHERE f.track_id=g.track_id))",
+        c.select_sql("t.id"),
+    );
+    Ok(conn
+        .prepare(&sql)?
+        .query_row(params_from_iter(params), |row| row.get(0))?)
+}
+
+pub(crate) fn search_loudness_needed(
+    conn: &Connection,
+    query: &SearchQuery,
+    fields: SearchFields,
+) -> Result<bool> {
+    let mut sql = Sql::new();
+    sql.search(query, fields);
+    sql.check_param_count()?;
+    loudness_needed_where(
+        conn,
+        "",
+        &format!("t.available=1 AND {}", sql.text),
+        sql.params,
+    )
+}
+
+fn loudness_needed_where(
+    conn: &Connection,
+    joins: &str,
+    condition: &str,
+    params: Vec<SqlValue>,
+) -> Result<bool> {
+    Ok(conn
+        .prepare(&loudness_probe_sql(joins, condition))?
+        .query_row(params_from_iter(params), |row| row.get(0))?)
+}
+
+pub(crate) fn loudness_probe_sql(joins: &str, condition: &str) -> String {
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM tracks t{joins} JOIN track_gain_data g ON g.track_id=t.id
+         WHERE {condition} AND g.state='none'
+         AND NOT EXISTS (SELECT 1 FROM track_loudness_failure f WHERE f.track_id=g.track_id))"
+    )
+}
+
 pub(crate) fn tracks_page(
     conn: &Connection,
     query: &TrackQuery,
@@ -426,7 +526,33 @@ pub(crate) fn tracks_page(
 ) -> Result<(Vec<TrackRow>, u64)> {
     let (ids, total) = ids_page(conn, query, u64::from(page.offset), u64::from(page.limit))?;
     let keys: Vec<String> = tags.iter().map(|k| tag_key(k)).collect::<Result<_>>()?;
-    Ok((reads::track_rows(conn, &ids, &keys)?, total))
+    let mut rows = reads::track_rows(conn, &ids, &keys)?;
+    if let Some(first) = query.sort.first() {
+        for row in &mut rows {
+            row.track.index_key = match first.field {
+                Field::Title => row.track.index_key.take(),
+                Field::Artist => row.track.artist_index_key.take(),
+                _ => None,
+            };
+        }
+    }
+    Ok((rows, total))
+}
+
+pub(crate) fn sections(conn: &Connection, query: &TrackQuery) -> Result<Vec<crate::Section>> {
+    let compiled = Compiled::new(query)?;
+    let Some((key, desc)) = query.sort.first().and_then(|first| {
+        compile::index_sort_column(&first.field).map(|key| (key, first.descending))
+    }) else {
+        return Ok(Vec::new());
+    };
+    let source = format!("tracks t{} WHERE {}", compiled.count_joins, compiled.cond);
+    let params: Vec<&dyn rusqlite::ToSql> = compiled
+        .where_params
+        .iter()
+        .map(|value| value as &dyn rusqlite::ToSql)
+        .collect();
+    crate::sort_index::sections(conn, &source, key, desc, &params)
 }
 
 #[cfg(all(test, feature = "desktop-fs"))]
@@ -435,7 +561,10 @@ pub(crate) fn explain_query(conn: &Connection, query: &TrackQuery) -> Result<Vec
     let mut params = compiled.select_params();
     params.extend([SqlValue::Integer(1), SqlValue::Integer(0)]);
     Ok(conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {}", compiled.select_sql()))?
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            compiled.select_sql("t.id")
+        ))?
         .query_map(params_from_iter(params.iter()), |r| r.get(3))?
         .collect::<rusqlite::Result<_>>()?)
 }

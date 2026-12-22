@@ -1,5 +1,5 @@
 {
-  "request_id": 75,
+  "request_id": 76,
   "idempotency_key": null,
   "command": {
     "type": "edit_cover",

@@ -57,11 +57,15 @@ impl OutputPolicy {
             self.cancel();
             return Some(Action::PauseClose);
         }
-        if facts.route.default_changed && facts.route.old_route_available == Some(true) {
+        let default_stream_invalidated = facts.contains(OutputEvent::DefaultStreamInvalidated);
+        if default_stream_invalidated
+            || (facts.route.default_changed && facts.route.old_route_available == Some(true))
+        {
             // Coalesce native default and endpoint-loss notifications before reopening.
+            let rebuild_required = default_stream_invalidated || facts.route.rebuild_required;
             if let Some(o) = &mut self.observation {
                 o.explicit_switch = true;
-                o.rebuild_required |= facts.route.rebuild_required;
+                o.rebuild_required |= rebuild_required;
             } else {
                 self.observation = Some(Observation {
                     generation: facts.generation,
@@ -69,7 +73,7 @@ impl OutputPolicy {
                     callbacks,
                     played,
                     explicit_switch: true,
-                    rebuild_required: facts.route.rebuild_required,
+                    rebuild_required,
                     tail_sampled: false,
                 });
             }

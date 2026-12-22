@@ -1,0 +1,15 @@
+{
+  "type": "artist_image",
+  "image": null,
+  "status": {
+    "mode": "review",
+    "revision": "r-artist-choice",
+    "state": "needs_choice",
+    "job": null,
+    "stage": null,
+    "provider": null,
+    "updated_at_ms": null,
+    "retry_at_ms": null,
+    "error": null
+  }
+}

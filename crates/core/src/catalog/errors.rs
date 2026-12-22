@@ -37,6 +37,9 @@ pub(crate) fn library_error(e: LibraryError) -> ContractError {
                         mpmp_library::ActionTarget::Playlist { id } => ObjectRef::Playlist {
                             id: PlaylistId(id.0),
                         },
+                        mpmp_library::ActionTarget::Album { ref key } => {
+                            ObjectRef::Album { key: key.clone() }
+                        }
                         mpmp_library::ActionTarget::Root { id } => {
                             ObjectRef::Root { id: RootId(id.0) }
                         }

@@ -88,7 +88,7 @@ impl Actor {
                 // The engine may hold the old next track already.
                 self.refresh_next();
                 self.regain_if_smart();
-                self.persistence.dirty = true;
+                self.save_now();
                 self.emit_state();
             }
             changed
@@ -111,7 +111,7 @@ impl Actor {
                 // What follows the current track depends on the mode (repeat one holds
                 // it); the engine may hold the old next track already.
                 self.refresh_next();
-                self.persistence.dirty = true;
+                self.save_now();
                 self.emit_state();
             }
             changed

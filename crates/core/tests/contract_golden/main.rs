@@ -31,7 +31,7 @@ use examples::Kind;
 use schema_walk::{SchemaRoot, Seg, field_path, get_mut};
 
 /// Every frozen set later cores must still understand. Never replace an older set.
-const FROZEN_SETS: &[&str] = &["v1.0"];
+const FROZEN_SETS: &[&str] = &["v1.0", "v1.1"];
 
 fn frozen_schema(set: &str) -> J {
     serde_json::from_str(&read(&golden_dir().join(set).join("contract.schema.json")))
@@ -277,6 +277,35 @@ fn golden_files_match_the_schema() {
         &json!({"request_id": 1, "command": {"type": "pause"}, "fade_ms": 5}),
     );
     assert!(!errors.is_empty());
+}
+
+#[test]
+fn r47_candidates_remain_valid_without_preview_fields() {
+    let mut old: J = serde_json::from_str(include_str!(
+        "../golden/current/query_result/metadata_candidates.json"
+    ))
+    .unwrap();
+    let candidate = old["candidates"][0].as_object_mut().unwrap();
+    for field in [
+        "script",
+        "word_synced",
+        "merged_count",
+        "in_use",
+        "line_count",
+        "excerpt",
+    ] {
+        candidate.remove(field);
+    }
+    let errors = schema_errors(&validators(&schema()), Kind::QueryResult, &old);
+    assert!(errors.is_empty(), "{errors:?}");
+    let result: mpmp_core::contract::QueryResult = serde_json::from_value(old).unwrap();
+    let current = &serde_json::to_value(result).unwrap()["candidates"][0];
+    assert_eq!(current["script"], "unknown");
+    assert_eq!(current["word_synced"], false);
+    assert_eq!(current["line_count"], 0);
+    assert_eq!(current["in_use"], false);
+    assert!(current.get("merged_count").is_none());
+    assert_eq!(current["excerpt"], json!([]));
 }
 
 /// Every variant of every enum (but the `unknown` fallbacks) and every optional field of
@@ -638,11 +667,8 @@ fn snapshot_advertises_frozen_minor_features() {
             live["contract_minor"].as_u64().unwrap() >= frozen["contract_minor"].as_u64().unwrap(),
             "{set}"
         );
-        assert!(
-            freeze::feature_changes(frozen, live).is_empty(),
-            "{set}: {:?}",
-            freeze::feature_changes(frozen, live)
-        );
+        let changes = freeze::feature_changes(frozen, live);
+        assert!(changes.is_empty(), "{set}: {changes:?}");
         for feature in frozen["features"].as_array().unwrap() {
             assert!(
                 live["features"].as_array().unwrap().contains(feature),
@@ -957,7 +983,7 @@ fn freeze_guard_ignores_annotations_consistently_but_preserves_field_names() {
 }
 
 #[test]
-fn api_1_0_features_match_documentation_and_current_snapshot() {
+fn features_match_documentation_and_frozen_and_current_snapshots() {
     let core = TestCore::new();
     let (live, _) = core.send(Kind::Query, &json!({"type":"snapshot"}), Origin::Ui);
     let current: J = serde_json::from_str(&read(
@@ -972,23 +998,35 @@ fn api_1_0_features_match_documentation_and_current_snapshot() {
             .map(|v| v.as_str().unwrap().to_owned())
             .collect()
     };
-    let inventory = include_str!("../../src/guarantees.md")
-        .split_once("<!-- api-1.0-features:start -->")
-        .unwrap()
-        .1
-        .split_once("<!-- api-1.0-features:end -->")
-        .unwrap()
-        .0;
-    let documented: BTreeSet<_> = inventory
-        .lines()
-        .filter_map(|line| line.strip_prefix("- `")?.strip_suffix('`'))
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(documented.len(), 23);
+    let documented = |minor| -> BTreeSet<String> {
+        include_str!("../../src/guarantees.md")
+            .split_once(&format!("<!-- api-1.{minor}-features:start -->"))
+            .unwrap()
+            .1
+            .split_once(&format!("<!-- api-1.{minor}-features:end -->"))
+            .unwrap()
+            .0
+            .lines()
+            .filter_map(|line| line.strip_prefix("- `")?.strip_suffix('`'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let baseline: J =
+        serde_json::from_str(&read(&golden_dir().join("v1.0/query_result/snapshot.json"))).unwrap();
+    let mut baseline_documented = documented(0);
+    assert_eq!(baseline_documented.len(), 23);
+    assert_eq!(features(&baseline["snapshot"]), baseline_documented);
+    for minor in 1..=mpmp_core::contract::CONTRACT_MINOR {
+        baseline_documented.extend(documented(minor));
+    }
+    let documented = baseline_documented;
     assert_eq!(features(&live["snapshot"]), documented);
     assert_eq!(features(&current["snapshot"]), documented);
     assert_eq!(live["snapshot"]["contract_version"], 1);
-    assert_eq!(live["snapshot"]["contract_minor"], 0);
+    assert_eq!(
+        live["snapshot"]["contract_minor"],
+        mpmp_core::contract::CONTRACT_MINOR
+    );
 }
 
 #[test]

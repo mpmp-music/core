@@ -121,6 +121,8 @@ pub enum LibraryError {
     /// says which kind of thing, the message which one.
     #[error("not found: {message}")]
     NotFound { what: NotFound, message: String },
+    #[error("artist metadata choice or album membership changed")]
+    MetadataCandidateStale,
     /// A playlist edit's `expected_revision` (or an undo's revision) is not the playlist's
     /// current revision: someone else changed it meanwhile.
     #[error("playlist changed: expected revision {expected}, it is at {actual}")]
@@ -161,6 +163,8 @@ pub enum NotFound {
     /// Unknown or purged playlist.
     Playlist,
     Track,
+    Album,
+    Artist,
     /// A playlist item that is not in the playlist.
     Item,
     /// Unknown or removed library root.
@@ -178,6 +182,8 @@ impl NotFound {
         match self {
             NotFound::Playlist => "playlist_not_found",
             NotFound::Track => "track_not_found",
+            NotFound::Album => "album_not_found",
+            NotFound::Artist => "artist_not_found",
             NotFound::Item => "item_not_found",
             NotFound::Root => "root_not_found",
             NotFound::Undo => "nothing_to_undo",
@@ -260,6 +266,7 @@ impl LibraryError {
             LibraryError::CheckpointIncomplete { .. }
             | LibraryError::WriteShutdown { .. }
             | LibraryError::FileJobShutdown { .. } => "db",
+            LibraryError::MetadataCandidateStale => "metadata_candidate_stale",
             LibraryError::RootReleased(_) => "root_released",
             LibraryError::InvalidQuery(_) => "invalid_query",
             LibraryError::NotFound { what, .. } => what.code(),
@@ -288,6 +295,18 @@ impl LibraryError {
                     rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
                 )
         )
+    }
+
+    /// Whether the device had no room for a write.
+    pub fn is_device_full(&self) -> bool {
+        use std::io::ErrorKind;
+        match self {
+            LibraryError::Io(e) => {
+                matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+            }
+            LibraryError::Db(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            _ => false,
+        }
     }
 
     pub(crate) fn not_found(what: NotFound, message: impl Into<String>) -> Self {

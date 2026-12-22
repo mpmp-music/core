@@ -13,7 +13,17 @@ pub(crate) struct FileAccess {
 #[derive(Default)]
 struct State {
     released: HashSet<RootId>,
+    // A grant check may lift only its own barrier. In particular it must
+    // never undo a concurrent release_root while the host drains leases.
+    unconfirmed: HashSet<RootId>,
     active: HashMap<RootId, usize>,
+    versions: HashMap<RootId, u64>,
+}
+
+impl State {
+    fn blocked(&self, root: RootId) -> bool {
+        self.released.contains(&root) || self.unconfirmed.contains(&root)
+    }
 }
 
 /// Keeps a root's files in use until dropped. Acquisition never accesses the filesystem.
@@ -25,7 +35,7 @@ pub struct FileLease {
 impl FileAccess {
     pub fn acquire(self: &Arc<Self>, root: RootId) -> Option<FileLease> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.released.contains(&root) {
+        if state.blocked(root) {
             return None;
         }
         *state.active.entry(root).or_default() += 1;
@@ -38,15 +48,45 @@ impl FileAccess {
         self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .released
-            .contains(&root)
+            .blocked(root)
     }
-    pub fn suspend(&self, root: RootId) -> bool {
-        self.state
+    /// Copy the session barriers without holding the lease lock during a catalog read.
+    pub fn blocked_roots(&self) -> Vec<RootId> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.released.union(&state.unconfirmed).copied().collect()
+    }
+
+    pub fn version(&self, root: RootId) -> u64 {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.versions.get(&root).copied().unwrap_or_default()
+    }
+
+    pub fn await_grant(&self, root: RootId) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.released.contains(&root) && state.unconfirmed.insert(root) {
+            *state.versions.entry(root).or_default() += 1;
+        }
+    }
+    pub fn pending_grants(&self) -> bool {
+        !self
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .released
-            .insert(root)
+            .unconfirmed
+            .is_empty()
+    }
+    pub fn confirm_grant(&self, root: RootId) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.unconfirmed.remove(&root) && !state.released.contains(&root)
+    }
+    pub fn suspend(&self, root: RootId) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = !state.blocked(root);
+        if state.released.insert(root) {
+            *state.versions.entry(root).or_default() += 1;
+        }
+        state.unconfirmed.remove(&root);
+        changed
     }
     pub fn wait_idle(&self, root: RootId, timeout: std::time::Duration) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -59,11 +99,11 @@ impl FileAccess {
         state.active.get(&root).copied().unwrap_or(0) == 0
     }
     pub fn resume(&self, root: RootId) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .released
-            .remove(&root)
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = state.blocked(root);
+        state.released.remove(&root);
+        state.unconfirmed.remove(&root);
+        changed
     }
 }
 
@@ -85,6 +125,21 @@ impl Drop for FileLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_grant_confirmation_never_undoes_an_explicit_release() {
+        let access = Arc::new(FileAccess::default());
+        let root = RootId(7);
+        access.await_grant(root);
+        assert!(access.pending_grants());
+        assert!(access.acquire(root).is_none());
+        assert!(!access.suspend(root));
+        assert!(!access.confirm_grant(root));
+        assert!(!access.pending_grants());
+        assert!(access.acquire(root).is_none());
+        assert!(access.resume(root));
+        assert!(access.acquire(root).is_some());
+    }
+
     #[test]
     fn release_blocks_new_access_and_waits_for_existing_handles() {
         let access = Arc::new(FileAccess::default());

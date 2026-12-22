@@ -1,4 +1,4 @@
-use super::reset::HOOK;
+use super::reset::{HOOK, prepare};
 use super::*;
 use crate::{Library, OpenOptions};
 use mpmp_storage::StorageBackends;
@@ -227,7 +227,7 @@ fn v1_ddl_matches_author_v13_exact_schema_fingerprint() {
 }
 
 #[test]
-fn missing_and_empty_databases_initialize_published_1_atomically() {
+fn missing_and_empty_databases_initialize_current_schema_atomically() {
     for existing in [false, true] {
         let dir = mpmp_test_support::TempDir::new().unwrap();
         let path = dir.path().join("library.db");
@@ -236,8 +236,8 @@ fn missing_and_empty_databases_initialize_published_1_atomically() {
         }
         drop(open(&path, false).unwrap());
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(header(&conn), (1, APPLICATION_ID));
-        assert_eq!(fingerprint::schema(&conn).unwrap(), SCHEMA_SHA256);
+        assert_eq!(header(&conn), (LATEST_VERSION, APPLICATION_ID));
+        assert_eq!(fingerprint::schema(&conn).unwrap(), V7_SHA256);
         assert!(backups(dir.path()).is_empty());
         drop(open(&path, false).unwrap());
         assert_eq!(Library::take_upgrade_notice(dir.path()).unwrap(), None);
@@ -383,7 +383,7 @@ fn early_v13_variants_keys_references_formats_and_unknown_objects_are_rejected()
 #[test]
 fn future_published_schemas_foreign_markers_nonempty_zero_and_damage_are_distinct() {
     for (version, app, expected) in [
-        (2, APPLICATION_ID, "schema_too_new"),
+        (LATEST_VERSION + 1, APPLICATION_ID, "schema_too_new"),
         (13, APPLICATION_ID, "schema_too_new"),
         (0, 0, "io"),
         (-1, 0, "io"),
@@ -634,7 +634,7 @@ fn pending_receipt_recovers_after_commit_notice_failure_and_history_is_readonly(
         assert_eq!(Library::take_upgrade_notice(dir.path()).unwrap(), None);
         assert_eq!(
             header(&Connection::open(&path).unwrap()),
-            (1, APPLICATION_ID)
+            (LATEST_VERSION, APPLICATION_ID)
         );
         drop(open(&path, false).unwrap()); // migrate=false does not consume pending evidence.
         assert!(dir.path().join("library-schema-reset-pending").exists());
@@ -656,10 +656,8 @@ fn pending_receipt_recovers_after_commit_notice_failure_and_history_is_readonly(
 fn lifetime_maintenance_lock_excludes_reset_while_another_library_writer_is_live() {
     let dir = mpmp_test_support::TempDir::new().unwrap();
     let path = dir.path().join("library.db");
-    let live = open(&path, true).unwrap();
-    let conn = Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 13).unwrap();
-    conn.pragma_update(None, "application_id", 0).unwrap();
+    let live = open(&dir.path().join("live.db"), true).unwrap();
+    let conn = development(&path);
     assert!(
         open(&path, true)
             .err()
@@ -671,7 +669,7 @@ fn lifetime_maintenance_lock_excludes_reset_while_another_library_writer_is_live
     assert!(backups(dir.path()).is_empty());
     drop(live);
     drop(open(&path, true).unwrap());
-    assert_eq!(header(&conn), (1, APPLICATION_ID));
+    assert_eq!(header(&conn), (LATEST_VERSION, APPLICATION_ID));
 }
 
 #[test]
@@ -985,7 +983,7 @@ fn published_open_waits_for_rollback_writer_before_enabling_wal() {
 
     let dir = mpmp_test_support::TempDir::new().unwrap();
     let path = dir.path().join("library.db");
-    drop(prepare(&path, &storage(), true).unwrap());
+    drop(prepare_latest(&path, &storage(), true).unwrap());
     let blocker = Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
 
@@ -1018,7 +1016,7 @@ fn published_open_reports_sqlite_busy_when_wal_upgrade_times_out() {
 
     let dir = mpmp_test_support::TempDir::new().unwrap();
     let path = dir.path().join("library.db");
-    drop(prepare(&path, &storage(), true).unwrap());
+    drop(prepare_latest(&path, &storage(), true).unwrap());
     let blocker = Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
 
@@ -1078,9 +1076,8 @@ fn identity_unsupported_backend_opens_published_but_refuses_development_reset() 
             .iter()
             .all(|op| *op == "capabilities")
     );
-    let conn = Connection::open(&path).unwrap();
-    conn.pragma_update(None, "application_id", 0).unwrap();
-    conn.pragma_update(None, "user_version", 13).unwrap();
+    let path = dir.path().join("development.db");
+    let conn = development(&path);
     let before = snapshot(&conn);
     drop(conn);
     let bytes = std::fs::read(&path).unwrap();
@@ -1142,7 +1139,7 @@ fn reset_session_runs_normal_wal_optimize_cover_recovery_and_pruning() {
     drop(conn);
     drop(Library::open(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
-    assert_eq!(header(&conn), (1, APPLICATION_ID));
+    assert_eq!(header(&conn), (LATEST_VERSION, APPLICATION_ID));
     assert_eq!(
         conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
             .unwrap(),
@@ -1214,12 +1211,12 @@ fn published_900_track_startup_retains_strict_recognition_at_measured_cost() {
     ))
     .unwrap();
     drop(conn);
-    drop(prepare(&path, &storage(), true).unwrap());
+    drop(open(&path, true).unwrap());
     let start = Instant::now();
     for _ in 0..20 {
         assert_eq!(
             Library::inspect_schema(&path).unwrap(),
-            "published schema 1"
+            "published schema 7"
         );
     }
     let recognize = start.elapsed() / 20;
@@ -1233,7 +1230,7 @@ fn published_900_track_startup_retains_strict_recognition_at_measured_cost() {
     );
     assert_eq!(
         header(&Connection::open(&path).unwrap()),
-        (1, APPLICATION_ID)
+        (LATEST_VERSION, APPLICATION_ID)
     );
 }
 
@@ -1399,4 +1396,275 @@ fn relabel_copy_reuses_reset_and_preserves_all_rows_before_normal_startup() {
         assert!(Library::relabel_schema_copy(&path, &storage()).is_err());
         assert_eq!(directory_metadata(dir.path()), files);
     }
+}
+
+#[test]
+fn schema_two_upgrade_adds_loudness_storage_and_preserves_every_existing_row() {
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let path = dir.path().join("library.db");
+    let mut conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&v1()).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    seed(&conn);
+    let tx = conn.transaction().unwrap();
+    upgrade_to_v2(&tx).unwrap();
+    tx.commit().unwrap();
+    let before = snapshot(&conn);
+    drop(conn);
+    assert_eq!(
+        Library::inspect_schema(&path).unwrap(),
+        "published schema 2"
+    );
+    let (_guard, reset) = prepare_latest(&path, &storage(), true).unwrap();
+    assert!(!reset);
+    assert_eq!(
+        Library::inspect_schema(&path).unwrap(),
+        "published schema 7"
+    );
+    let conn = Connection::open(&path).unwrap();
+    let after = snapshot(&conn);
+    for (name, mut rows) in before {
+        if name == "track_loudness" {
+            for row in &mut rows {
+                row.push(Value::Integer(0)); // v6 defaults existing measurements to complete.
+            }
+        }
+        if !name.starts_with("sqlite_stat") {
+            assert_eq!(after[&name], rows, "{name}");
+        }
+    }
+    assert_eq!(header(&conn), (LATEST_VERSION, APPLICATION_ID));
+    assert!(after["loudness_lane"].is_empty());
+    assert!(after["loudness_queue"].is_empty());
+    assert_eq!(after["loudness_import"].len(), 1);
+}
+
+#[test]
+fn schema_three_upgrade_backfills_gain_data_and_library_count() {
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let path = dir.path().join("library.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&v1()).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    upgrade_to_v2(&conn).unwrap();
+    upgrade_to_v3(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO roots(id,path,added_at) VALUES(1,'/synthetic',1);
+         INSERT INTO tracks(id,root_id,rel_path,size,mtime_ms,album_key,added_at,updated_at,rg_track_gain,rg_album_gain)
+         VALUES(1,1,'one.flac',2,3,'a',1,1,-2,-3), (2,1,'two.flac',2,3,'a',1,1,NULL,NULL);
+         INSERT INTO track_loudness(track_id,version,sample_peak,measured_at,statistics)
+         SELECT 2, json_array(2,3,NULL,NULL,NULL,NULL,NULL,NULL,'two.flac',1,NULL,NULL), 0.0, 1,
+                CAST(X'5231323801' || zeroblob(8000) AS BLOB);",
+    ).unwrap();
+    drop(conn);
+    assert_eq!(
+        Library::inspect_schema(&path).unwrap(),
+        "published schema 3"
+    );
+    let lib = open(&path, true).unwrap();
+    let rows = lib
+        .track_rows(&[crate::TrackId(1), crate::TrackId(2)], &[])
+        .unwrap();
+    assert_eq!(rows[0].gain_data, crate::GainData::Tags);
+    assert_eq!(rows[1].gain_data, crate::GainData::Measured);
+    assert!(!lib.library_loudness_needed().unwrap());
+}
+
+#[test]
+fn schema_four_upgrade_preserves_in_progress_loudness_queue() {
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let path = dir.path().join("library.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&v1()).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    upgrade_to_v2(&conn).unwrap();
+    upgrade_to_v3(&conn).unwrap();
+    upgrade_to_v4(&conn).unwrap();
+    assert_eq!(fingerprint::schema(&conn).unwrap(), V4_SHA256);
+    conn.execute_batch(
+        "INSERT INTO roots(id,path,added_at) VALUES(1,'/synthetic',1);
+         INSERT INTO tracks(id,root_id,rel_path,size,mtime_ms,album_key,added_at,updated_at)
+         VALUES(1,1,'one.flac',2,3,'a',1,1);
+         INSERT INTO loudness_queue VALUES(1,5,'user');
+         INSERT INTO track_loudness_partial
+         SELECT id,json_array(size,mtime_ms,cue_sheet,cue_number,cue_start,cue_end,cue_size,
+                cue_mtime_ms,rel_path,root_id,sample_rate,channels),NULL,NULL,64,1000,X'010203',2
+         FROM tracks WHERE id=1;
+         INSERT INTO meta VALUES('loudness_lane_done',7);",
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(
+        Library::inspect_schema(&path).unwrap(),
+        "published schema 4"
+    );
+    let lib = open(&path, true).unwrap();
+    let lane = lib.loudness_lane().unwrap();
+    assert_eq!((lane.done, lane.remaining), (7, 1));
+    let queue = lib.loudness_queue_entries().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].track, crate::TrackId(1));
+    assert!(queue[0].user);
+    assert_eq!(queue[0].retry, None);
+    let partial = lib.loudness_partial(queue[0].track).unwrap().unwrap();
+    assert_eq!(partial.next_frame, 64);
+    assert_eq!(partial.state, [1, 2, 3]);
+    let counts = lib.loudness_counts().unwrap();
+    assert_eq!((counts.pending, counts.partial, counts.failed), (0, 1, 0));
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(header(&conn), (7, APPLICATION_ID));
+    assert_eq!(fingerprint::schema(&conn).unwrap(), V7_SHA256);
+    assert_eq!(
+        Library::inspect_schema(&path).unwrap(),
+        "published schema 7"
+    );
+}
+
+#[test]
+fn incomplete_development_schema_five_is_refused_without_modifying_it() {
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let path = dir.path().join("library.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&v1()).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    upgrade_to_v2(&conn).unwrap();
+    upgrade_to_v3(&conn).unwrap();
+    upgrade_to_v4(&conn).unwrap();
+    upgrade_to_v5(&conn).unwrap();
+    conn.execute_batch("DROP TABLE loudness_queue_retry; DROP TABLE loudness_auto_rescan;")
+        .unwrap();
+    drop(conn);
+    let before = std::fs::read(&path).unwrap();
+    let error = open(&path, true).err().unwrap();
+    assert!(error.to_string().contains("fingerprint"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn schema_five_preserves_diagnostics_and_retries_only_old_decode_errors_once() {
+    use crate::{LoudnessCandidates, LoudnessEnqueue, TrackId};
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let path = dir.path().join("library.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&v1()).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    upgrade_to_v2(&conn).unwrap();
+    upgrade_to_v3(&conn).unwrap();
+    upgrade_to_v4(&conn).unwrap();
+    upgrade_to_v5(&conn).unwrap();
+    assert_eq!(fingerprint::schema(&conn).unwrap(), V5_SHA256);
+    conn.execute_batch(
+        "INSERT INTO roots(id,path,added_at) VALUES(1,'/synthetic',1);
+         INSERT INTO tracks(id,root_id,rel_path,size,mtime_ms,album_key,added_at,updated_at,rg_track_gain,rg_album_gain)
+         VALUES(1,1,'one.flac',2,3,'a',1,1,-2,-3), (2,1,'two.flac',2,3,'a',1,1,NULL,NULL);
+         DELETE FROM loudness_import;
+         INSERT INTO track_loudness_failure
+         SELECT id,json_array(size,mtime_ms,cue_sheet,cue_number,cue_start,cue_end,cue_size,
+                cue_mtime_ms,rel_path,root_id,sample_rate,channels),
+                CASE id WHEN 1 THEN 'decode_error' ELSE 'unsupported_format' END FROM tracks;",
+    ).unwrap();
+    drop(conn);
+    assert_eq!(
+        Library::inspect_schema(&path).unwrap(),
+        "published schema 5"
+    );
+    let lib = open(&path, true).unwrap();
+    let counts = lib.loudness_counts().unwrap();
+    assert_eq!((counts.failed, counts.pending), (2, 0));
+    assert!(
+        counts
+            .failures
+            .iter()
+            .all(|f| f.detail.is_none() && f.failed_at_ms.is_none())
+    );
+    let smart = |lib: &Library| {
+        lib.loudness_candidates(LoudnessCandidates::Recent, 16, None, true, "[]")
+            .unwrap()
+    };
+    assert_eq!(smart(&lib), [TrackId(1)]);
+    let source = lib.loudness_source(TrackId(1)).unwrap().unwrap();
+    assert!(!source.failed);
+    assert!(lib.loudness_source(TrackId(2)).unwrap().unwrap().failed);
+    lib.enqueue_loudness(LoudnessEnqueue::DiscardImport, vec![], false)
+        .unwrap();
+    drop(lib);
+    let lib = open(&path, false).unwrap();
+    assert!(
+        lib.enqueue_loudness(LoudnessEnqueue::Import, vec![], true)
+            .unwrap()
+    );
+    assert_eq!(lib.loudness_lane().unwrap().remaining, 1);
+    assert!(smart(&lib).is_empty());
+    drop(lib);
+    let lib = open(&path, false).unwrap();
+    assert_eq!(lib.reconcile_loudness_lane(None).unwrap(), None);
+    assert_eq!(lib.loudness_lane().unwrap().remaining, 1);
+    assert!(
+        lib.store_loudness_failure_with_detail(
+            TrackId(1),
+            source.version,
+            "decode_error".into(),
+            "bad packet".into()
+        )
+        .unwrap()
+    );
+    drop(lib);
+    let lib = open(&path, false).unwrap();
+    assert_eq!(lib.reconcile_loudness_lane(None).unwrap(), Some(1));
+    assert!(smart(&lib).is_empty());
+    assert!(
+        !lib.enqueue_loudness(LoudnessEnqueue::Import, vec![], false)
+            .unwrap()
+    );
+    let failures = lib.loudness_counts().unwrap().failures;
+    assert_eq!(failures[0].detail.as_deref(), Some("bad packet"));
+    assert!(failures[0].failed_at_ms.is_some());
+    assert_eq!(failures[1], counts.failures[1]);
+}
+
+#[test]
+fn schema_six_preserves_failure_evidence_and_requires_migration() {
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let path = dir.path().join("library.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(&v1()).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    for upgrade in [
+        upgrade_to_v2,
+        upgrade_to_v3,
+        upgrade_to_v4,
+        upgrade_to_v5,
+        upgrade_to_v6,
+    ] {
+        upgrade(&conn).unwrap();
+    }
+    assert_eq!(fingerprint::schema(&conn).unwrap(), V6_SHA256);
+    conn.execute_batch(
+        "INSERT INTO roots(id,path,added_at) VALUES(1,'/synthetic',1);
+         INSERT INTO tracks(id,root_id,rel_path,size,mtime_ms,album_key,added_at,updated_at)
+         VALUES(1,1,'one.flac',2,3,'a',1,1);
+         INSERT INTO track_loudness_failure VALUES(1,'stamp','decode_error','broken packet',12345,2);",
+    )
+    .unwrap();
+    let before = snapshot(&conn);
+    drop(conn);
+    assert!(open(&path, false).is_err());
+    assert_eq!(
+        Library::inspect_schema(&path).unwrap(),
+        "published schema 6"
+    );
+    let _library = open(&path, true).unwrap();
+    let conn = Connection::open(path).unwrap();
+    assert_eq!(header(&conn), (7, APPLICATION_ID));
+    assert_eq!(fingerprint::schema(&conn).unwrap(), V7_SHA256);
+    assert_eq!(
+        snapshot(&conn)["track_loudness_failure"],
+        before["track_loudness_failure"]
+    );
 }

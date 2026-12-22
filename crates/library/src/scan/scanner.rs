@@ -2,18 +2,32 @@ use super::*;
 
 impl Scanner<'_> {
     pub(super) fn run(&mut self, id: ScanId, claim: &mut ScanClaim<'_>) -> Result<ScanReport> {
-        let (coalesced, cancelled) = match self.scan_all(id, claim) {
-            Ok(coalesced) => (coalesced, false),
+        let started = Instant::now();
+        let result = match self.scan_all(id, claim) {
+            Ok(coalesced) => Ok((coalesced, false)),
             Err(LibraryError::Cancelled) => {
                 // Keep the work done so far.
                 if let Err(err) = self.flush() {
                     tracing::warn!(%err, "cannot write rows of cancelled scan");
                 }
-                tracing::info!(?self.progress, "library scan cancelled");
-                (claim.coalesced(), true)
+                Ok((claim.coalesced(), true))
             }
-            Err(err) => return Err(err),
+            Err(err) => Err(err),
         };
+        let (status, coalesced) = match &result {
+            Ok((coalesced, false)) => ("finished", *coalesced),
+            Ok((coalesced, true)) => ("cancelled", *coalesced),
+            Err(_) => ("failed", 0),
+        };
+        self.timing.log(
+            started.elapsed(),
+            id,
+            status,
+            self.passes,
+            coalesced,
+            self.progress,
+        );
+        let (coalesced, cancelled) = result?;
         let p = self.progress;
         Ok(ScanReport {
             diagnostics: std::mem::take(&mut self.diagnostics),
@@ -79,21 +93,19 @@ impl Scanner<'_> {
             }
         };
         if let Some(seen) = self.rescan_request.filter(|_| !self.root_skipped) {
-            self.inner
-                .writer
-                .run(move |conn| Ok(schema::clear_rescan(conn, seen)?))?;
+            measure(&mut self.timing.db, || {
+                self.inner
+                    .writer
+                    .run(move |conn| Ok(schema::clear_rescan(conn, seen)?))
+            })?;
         }
         // Planner statistics for what the scan added (the first scan fills the library).
-        if let Err(err) = self.inner.writer.run(|conn| Ok(schema::optimize(conn)?)) {
+        if let Err(err) = measure(&mut self.timing.db, || {
+            self.inner.writer.run(|conn| Ok(schema::optimize(conn)?))
+        }) {
             tracing::warn!(%err, "cannot update the library statistics");
         }
         (self.report)(self.progress);
-        tracing::info!(scan = id.0,
-         passes = self.passes,
-         coalesced,
-         ?self.progress,
-         "library scan finished");
-
         Ok(coalesced)
     }
 
@@ -177,7 +189,9 @@ impl Scanner<'_> {
                 other => other?,
             }
         }
-        self.inner.writer.call(|reply| WriteCmd::Flush { reply })
+        measure(&mut self.timing.db, || {
+            self.inner.writer.call(|reply| WriteCmd::Flush { reply })
+        })
     }
 
     pub(super) fn check_root(&self, root: RootId) -> Result<()> {
@@ -204,6 +218,13 @@ impl Scanner<'_> {
         }
     }
 
+    pub(super) fn mark_provider_unavailable(&mut self, root: RootId) -> Result<()> {
+        self.progress.removed += measure(&mut self.timing.db, || {
+            self.inner.mark_root_unavailable(root)
+        })?;
+        Ok(())
+    }
+
     fn scan_root(&mut self, root: &Root, walked: Option<Walked>, epoch: u64) -> Result<()> {
         self.flush()?;
         self.check_root(root.id)?;
@@ -215,6 +236,7 @@ impl Scanner<'_> {
             sheets,
             completeness,
             enumerated: _,
+            provider_names,
         }) = walked
         else {
             return Ok(());
@@ -230,7 +252,11 @@ impl Scanner<'_> {
             .inner
             .pool
             .read(|conn| reads::root_files(conn, root.id))?;
-        if !self.scope.directory_only(root) && files.is_empty() && known.any_available() {
+        if provider_names.is_none()
+            && !self.scope.directory_only(root)
+            && files.is_empty()
+            && known.any_available()
+        {
             // An empty mount point looks like this when its drive is unplugged.
             tracing::warn!(
                 root = %root.path.display(),
@@ -256,17 +282,31 @@ impl Scanner<'_> {
         };
         let mut seen: HashSet<TrackId> =
             HashSet::with_capacity(known.files.len() + known.cues.len());
-        let mut plan = self.plan_sheets(root, &sheets, &files, forced, &known)?;
+        let mut plan = self.plan_sheets(
+            root,
+            &sheets,
+            &files,
+            forced,
+            &known,
+            provider_names.as_ref(),
+        )?;
+        let observed_keys: HashSet<_> = files
+            .iter()
+            .chain(&sheets)
+            .map(|file| file.rel_path.as_str())
+            .collect();
         // A virtual track is keyed by its sheet as well as its audio path. An
         // unreadable sheet retains current tracks and ownership of the audio.
         // Unavailable historical cuts are not evidence of current ownership.
         for ((sheet, _), cue) in &known.cues {
-            if cue.available
-                && (!completeness.can_mark_missing(sheet)
-                    || !completeness.can_mark_missing(&cue.rel_path))
-            {
+            if [sheet, &cue.rel_path].into_iter().any(|path| {
+                !completeness.can_mark_missing(path)
+                    && (provider_names.is_none() || !observed_keys.contains(path.as_str()))
+            }) {
                 plan.kept.push(cue.id);
-                plan.claimed.insert(cue.rel_path.clone());
+                if cue.available {
+                    plan.claimed.insert(cue.rel_path.clone());
+                }
             }
         }
         if self.scope.directory_only(root) {
@@ -294,10 +334,13 @@ impl Scanner<'_> {
             .collect();
         if !singletons.is_empty() {
             let root_id = root.id;
-            let retained = self.inner.writer.run_data(move |conn| {
-                crate::db::writer::reclassify_singletons(conn, root_id, &singletons)
+            let changes = measure(&mut self.timing.db, || {
+                self.inner.writer.run_data(move |conn| {
+                    crate::db::writer::reclassify_singletons(conn, root_id, &singletons)
+                })
             })?;
-            for (path, ids) in retained {
+            self.note_track_changes(changes.changed);
+            for (path, ids) in changes.retained {
                 plan.claimed.insert(path.clone());
                 plan.supplements.remove(&path);
                 plan.kept.extend(ids);
@@ -309,14 +352,141 @@ impl Scanner<'_> {
             .read(|conn| reads::root_files(conn, root.id))?;
 
         self.scan_sheet_tracks(root, &plan, &files, forced, &known, &mut seen)?;
-        // Tracks of sheets embedded in a file, by that file.
-        let mut embedded: HashMap<&str, Vec<(u32, &KnownCue)>> = HashMap::new();
-        for ((sheet, number), cue) in &known.cues {
+        let mut embedded: HashMap<&str, Vec<&KnownCue>> = HashMap::new();
+        for ((sheet, _), cue) in &known.cues {
             if *sheet == cue.rel_path {
-                embedded.entry(sheet).or_default().push((*number, cue));
+                embedded.entry(sheet).or_default().push(cue);
             }
         }
-        for file in &files {
+        let planned: Vec<_> = files
+            .iter()
+            .map(|file| AudioFilePlan::new(file, &plan, &known, &embedded))
+            .collect();
+        let reads: Vec<_> = planned
+            .iter()
+            .filter(|entry| entry.needs_read())
+            .map(|entry| (entry.file, !entry.tag_refresh_only()))
+            .collect();
+        self.with_audio_reads(root, forced, &reads, |scanner, reads| {
+            scanner.scan_audio_files(root, &plan, &known, &mut seen, planned, reads)
+        })?;
+        self.check_root(root.id)?;
+        // Rows hidden during SAF grant loss can still own queued work. Once
+        // a complete listing proves one gone, run the usual removal trigger
+        // even though the row is already unavailable.
+        let suspended = if provider_names.is_some() && !self.scope.directory_only(root) {
+            self.inner.pool.read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM tracks WHERE root_id=?1 AND available=0 AND
+                     (id IN (SELECT track_id FROM loudness_queue)
+                       OR id IN (SELECT track_id FROM track_loudness_partial))",
+                )?;
+                Ok(stmt
+                    .query_map([root.id.0], |row| Ok(TrackId(row.get(0)?)))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?)
+            })?
+        } else {
+            HashSet::new()
+        };
+        let mut gone: Vec<_> = known
+            .files
+            .iter()
+            .map(|(rel_path, k)| (rel_path, k.id, k.available))
+            .chain(
+                known
+                    .cues
+                    .values()
+                    .map(|k| (&k.rel_path, k.id, k.available)),
+            )
+            .filter(|&(rel_path, id, available)| {
+                !self.scope.directory_only(root)
+                    && (available || suspended.contains(&id))
+                    && !seen.contains(&id)
+                    && completeness.can_mark_missing(rel_path)
+            })
+            .map(|(relative, id, _)| (root.path.join(relative), id))
+            .collect();
+        self.flush()?;
+        if !gone.is_empty() {
+            // The generation and the absence update share the file-write gate.
+            // A later publisher cannot open a gap between re-enumeration and commit.
+            let _writes = self
+                .inner
+                .tag_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self
+                .inner
+                .pool
+                .read(crate::tags::job::intents::blocks_metadata_writes)?
+            {
+                gone.clear();
+            }
+            let stale = self.inner.file_namespace_epoch.load(Ordering::Acquire) != epoch;
+            let mut refreshed = HashMap::new();
+            for (path, id) in gone {
+                self.check_root(root.id)?;
+                if stale {
+                    let (parent, name) = (path.parent().unwrap(), path.file_name().unwrap());
+                    let names = refreshed.entry(parent.to_owned()).or_insert_with(|| {
+                        measure(&mut self.timing.enumeration, || {
+                            std::fs::read_dir(parent).and_then(|entries| {
+                                entries
+                                    .map(|entry| entry.map(|entry| entry.file_name()))
+                                    .collect::<std::io::Result<HashSet<_>>>()
+                            })
+                        })
+                    });
+                    if names.as_ref().map_or(true, |names| names.contains(name)) {
+                        continue;
+                    }
+                }
+                self.batch.unavailable.push(id);
+                if !suspended.contains(&id) {
+                    self.progress.removed += 1;
+                }
+                self.flush_if_full()?;
+            }
+            self.flush()?;
+        }
+        self.check_root(root.id)?;
+        let root_id = root.id;
+        if !completeness.root_readable {
+            self.root_skipped = true;
+            Ok(())
+        } else if !self.scope.directory_only(root) {
+            measure(&mut self.timing.db, || {
+                self.inner
+                    .writer
+                    .call(|reply| WriteCmd::FinishScan { root_id, reply })
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// An unchanged row: made available again if it was not, its folder's cover noted.
+    fn scan_audio_files(
+        &mut self,
+        root: &Root,
+        plan: &super::cue_plan::SheetPlan,
+        known: &KnownRows,
+        seen: &mut HashSet<TrackId>,
+        planned: Vec<AudioFilePlan<'_>>,
+        reads: &mut super::audio::AudioReads<'_>,
+    ) -> Result<()> {
+        for entry in planned {
+            let keeps_cuts = entry.keeps_cuts();
+            let tag_refresh_only = entry.tag_refresh_only();
+            let AudioFilePlan {
+                file,
+                existing,
+                claimed,
+                unchanged_file,
+                current,
+                previous_cuts,
+                changed_supplement,
+            } = entry;
             #[cfg(all(test, feature = "desktop-fs"))]
             if let Some(hook) = self.inner.hooks.scan_file.lock().unwrap().clone() {
                 hook(root.id, &file.rel_path);
@@ -329,8 +499,7 @@ impl Scanner<'_> {
             if !std::mem::replace(counted, true) {
                 self.progress.scanned += 1;
             }
-            let existing = known.files.get(&file.rel_path);
-            if plan.claimed.contains(&file.rel_path) {
+            if claimed {
                 // Cut into tracks by a sheet next to it: not a track of its own.
                 if let Some(known) = existing {
                     seen.insert(known.id);
@@ -342,19 +511,7 @@ impl Scanner<'_> {
                 self.tick();
                 continue;
             }
-            let same = |size: u64, mtime_ms: i64| size == file.size && mtime_ms == file.mtime_ms;
-            let unchanged_file = existing.filter(|k| !k.hidden && same(k.size, k.mtime_ms));
-            let changed_supplement = plan.changed_supplements.contains(&file.rel_path);
-            // An unchanged file with a sheet in it: its tracks as last read (rows from older
-            // versions of the file, or of its sheet, have other stamps).
-            let current: Vec<&KnownCue> = embedded
-                .get(file.rel_path.as_str())
-                .into_iter()
-                .flatten()
-                .map(|&(_, cue)| cue)
-                .filter(|cue| same(cue.size, cue.mtime_ms) && same(cue.cue_size, cue.cue_mtime_ms))
-                .collect();
-            if !current.is_empty() && current.iter().all(|c| c.artists_complete) {
+            if keeps_cuts {
                 for cue in current {
                     seen.insert(cue.id);
                     self.keep_unchanged(cue.id, cue.available, cue.has_folder_art, file);
@@ -373,7 +530,11 @@ impl Scanner<'_> {
                 seen.insert(known.id);
                 // A hidden file is read again: whether it is still cut into tracks depends
                 // on what is in it.
-                if known.artists_complete && unchanged_file.is_some() && !changed_supplement {
+                if known.artists_complete
+                    && !known.tags_pending
+                    && unchanged_file.is_some()
+                    && !changed_supplement
+                {
                     self.keep_unchanged(known.id, known.available, known.has_folder_art, file);
                     self.flush_if_full()?;
                     self.tick();
@@ -381,7 +542,7 @@ impl Scanner<'_> {
                 }
             }
             let path = root.path.join(&file.rel_path);
-            match read_audio(self.inner, &path, forced) {
+            match reads.read(self, file)? {
                 Ok(mut meta) => {
                     #[cfg(all(test, feature = "desktop-fs"))]
                     if let Some(hook) = self
@@ -410,29 +571,47 @@ impl Scanner<'_> {
                         }
                     }
                     let cuts = panic::catch_unwind(AssertUnwindSafe(|| {
+                        if tag_refresh_only && current.is_empty() {
+                            // This file was indexed whole. Leave that decision to a
+                            // full read of a changed file or supplement.
+                            return Vec::new();
+                        }
                         meta.embedded_cue
                             .as_deref()
                             .map(|text| usable_cuts(&Sheet::parse(text), true, &meta))
                             .unwrap_or_default()
                     }));
-                    let cuts = match cuts {
+                    let mut cuts = match cuts {
                         Ok(cuts) => cuts,
                         Err(_) => {
                             self.error(&path, ScanErrorCode::ReaderPanicked, "CUE reader panicked");
-                            for &(_, cue) in
-                                embedded.get(file.rel_path.as_str()).into_iter().flatten()
-                            {
+                            for cue in previous_cuts {
                                 seen.insert(cue.id);
                             }
                             continue;
                         }
                     };
+                    if tag_refresh_only && !current.is_empty() {
+                        // Only the stored cuts are being backfilled. Without properties the
+                        // parser cannot tell if other CUE entries were beyond the audio's end.
+                        let ids: HashSet<_> = current.iter().map(|cue| cue.id).collect();
+                        seen.extend(&ids);
+                        cuts.retain(|cut| {
+                            known
+                                .cues
+                                .get(&(file.rel_path.clone(), cut.number))
+                                .is_some_and(|cue| ids.contains(&cue.id))
+                        });
+                        if cuts.is_empty() {
+                            continue;
+                        }
+                    }
                     if cuts.is_empty() {
-                        let people_only = !changed_supplement && unchanged_file.is_some();
+                        let tags_only = !changed_supplement && unchanged_file.is_some();
                         let compare = unchanged_file
                             .filter(|old| changed_supplement && old.artists_complete)
                             .map(|old| old.id);
-                        if !people_only
+                        if !tags_only
                             && let Some(fingerprint) =
                                 plan.supplement_fingerprints.get(&file.rel_path)
                         {
@@ -451,6 +630,7 @@ impl Scanner<'_> {
                                 .supplement_reads
                                 .insert(file.rel_path.clone(), compare);
                         }
+                        self.record_display(file);
                         self.batch.upserts.push(TrackRecord {
                             root_id: root.id,
                             rel_path: file.rel_path.clone(),
@@ -461,10 +641,10 @@ impl Scanner<'_> {
                             cue: None,
                             based_on: existing.map(|k| (k.size, k.mtime_ms)),
                             based_on_revision: existing.map(|k| k.revision),
-                            artists_only: people_only,
+                            tags_only,
                             file_identity: file.file_identity,
                         });
-                        if people_only {
+                        if tags_only {
                             if let Some(old) = existing {
                                 self.keep_unchanged(
                                     old.id,
@@ -477,14 +657,15 @@ impl Scanner<'_> {
                             self.count_upsert(existing.is_some());
                         }
                     } else {
+                        self.backfill_hidden_file(root, file, existing, &meta);
                         for cut in &cuts {
                             let key = (file.rel_path.clone(), cut.number);
                             let old = known.cues.get(&key);
                             seen.extend(old.map(|k| k.id));
                             // The sheet is the file itself.
                             self.push_cut(root, file, file, cut, &meta, None);
-                            self.guard_cut(old, file, file);
-                            if self.batch.upserts.last().is_some_and(|r| r.artists_only) {
+                            self.guard_cut(old, file, file, known);
+                            if self.batch.upserts.last().is_some_and(|r| r.tags_only) {
                                 if let Some(old) = old {
                                     self.keep_unchanged(
                                         old.id,
@@ -517,86 +698,51 @@ impl Scanner<'_> {
                             format_args!("cannot read audio file: {err}"),
                         );
                     }
-                    for &(_, cue) in embedded.get(file.rel_path.as_str()).into_iter().flatten() {
-                        seen.insert(cue.id);
+                    if let Some(row) = existing.filter(|row| row.tags_pending) {
+                        self.batch.failed_tags.push((row.id, row.revision));
                     }
+                    for cue in previous_cuts {
+                        seen.insert(cue.id);
+                        if cue.tags_pending {
+                            self.batch.failed_tags.push((cue.id, cue.revision));
+                        }
+                    }
+                    self.flush_if_full()?;
                 }
             }
             self.tick();
         }
-        self.check_root(root.id)?;
-        let mut gone: Vec<_> = known
-            .files
-            .iter()
-            .map(|(rel_path, k)| (rel_path, k.id, k.available))
-            .chain(
-                known
-                    .cues
-                    .values()
-                    .map(|k| (&k.rel_path, k.id, k.available)),
-            )
-            .filter(|&(rel_path, id, available)| {
-                !self.scope.directory_only(root)
-                    && available
-                    && !seen.contains(&id)
-                    && completeness.can_mark_missing(rel_path)
-            })
-            .map(|(relative, id, _)| (root.path.join(relative), id))
-            .collect();
-        self.flush()?;
-        if !gone.is_empty() {
-            // The generation and the absence update share the file-write gate.
-            // A later publisher cannot open a gap between re-enumeration and commit.
-            let _writes = self
-                .inner
-                .tag_jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if self
-                .inner
-                .pool
-                .read(crate::tags::job::intents::blocks_metadata_writes)?
-            {
-                gone.clear();
-            }
-            let stale = self.inner.file_namespace_epoch.load(Ordering::Acquire) != epoch;
-            let mut refreshed = HashMap::new();
-            for (path, id) in gone {
-                self.check_root(root.id)?;
-                if stale {
-                    let (parent, name) = (path.parent().unwrap(), path.file_name().unwrap());
-                    let names = refreshed.entry(parent.to_owned()).or_insert_with(|| {
-                        std::fs::read_dir(parent).and_then(|entries| {
-                            entries
-                                .map(|entry| entry.map(|entry| entry.file_name()))
-                                .collect::<std::io::Result<HashSet<_>>>()
-                        })
-                    });
-                    if names.as_ref().map_or(true, |names| names.contains(name)) {
-                        continue;
-                    }
-                }
-                self.batch.unavailable.push(id);
-                self.progress.removed += 1;
-                self.flush_if_full()?;
-            }
-            self.flush()?;
-        }
-        self.check_root(root.id)?;
-        let root_id = root.id;
-        if !completeness.root_readable {
-            self.root_skipped = true;
-            Ok(())
-        } else if !self.scope.directory_only(root) {
-            self.inner
-                .writer
-                .call(|reply| WriteCmd::FinishScan { root_id, reply })
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
 
-    /// An unchanged row: made available again if it was not, its folder's cover noted.
+    /// Reuse a CUE source read to backfill its retained whole-file row.
+    pub(super) fn backfill_hidden_file(
+        &mut self,
+        root: &Root,
+        file: &Found,
+        row: Option<&reads::KnownFile>,
+        meta: &TrackMeta,
+    ) {
+        let Some(row) = row.filter(|row| {
+            row.hidden && row.tags_pending && file.same_stamp(row.size, row.mtime_ms)
+        }) else {
+            return;
+        };
+        self.batch.upserts.push(TrackRecord {
+            root_id: root.id,
+            rel_path: file.rel_path.clone(),
+            size: file.size,
+            mtime_ms: file.mtime_ms,
+            has_folder_art: file.folder_art,
+            meta: meta.clone(),
+            cue: None,
+            based_on: Some((row.size, row.mtime_ms)),
+            based_on_revision: Some(row.revision),
+            tags_only: true,
+            file_identity: file.file_identity,
+        });
+    }
+
     pub(super) fn keep_unchanged(
         &mut self,
         id: TrackId,
@@ -623,11 +769,26 @@ impl Scanner<'_> {
         }
     }
 
+    pub(super) fn record_display(&mut self, file: &Found) {
+        if let Some(display) = &file.display_path {
+            self.batch
+                .display_paths
+                .insert(file.rel_path.clone(), display.clone());
+        }
+    }
+
     pub(super) fn flush_if_full(&mut self) -> Result<()> {
         if self.batch.len() >= BATCH_ROWS {
             self.flush()?;
         }
         Ok(())
+    }
+
+    fn note_track_changes(&self, tracks: Vec<TrackId>) {
+        self.changed_tracks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(tracks);
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -645,11 +806,14 @@ impl Scanner<'_> {
             ..ScanBatch::default()
         };
         let batch = std::mem::replace(&mut self.batch, next);
-        let result = self.inner.writer.call(|reply| WriteCmd::Scan {
-            root_id,
-            batch,
-            reply,
+        let result = measure(&mut self.timing.db, || {
+            self.inner.writer.call(|reply| WriteCmd::Scan {
+                root_id,
+                batch: Box::new(batch),
+                reply,
+            })
         })?;
+        self.note_track_changes(result.changed_tracks);
         self.progress.updated += result.updated;
         self.progress.restored += result.restored;
         if !result.confirmed_supplements.is_empty() {
@@ -673,35 +837,87 @@ impl Scanner<'_> {
     }
 }
 
-/// Reads one audio file's tags and properties. Tag parsers see arbitrary bytes; a panic on
-/// one file must not end the scan.
+/// Classifies files once so the read queue and ordered writer agree on every skip.
+struct AudioFilePlan<'a> {
+    file: &'a Found,
+    existing: Option<&'a reads::KnownFile>,
+    claimed: bool,
+    unchanged_file: Option<&'a reads::KnownFile>,
+    current: Vec<&'a KnownCue>,
+    previous_cuts: &'a [&'a KnownCue],
+    changed_supplement: bool,
+}
+
+impl<'a> AudioFilePlan<'a> {
+    fn new(
+        file: &'a Found,
+        plan: &super::cue_plan::SheetPlan,
+        known: &'a KnownRows,
+        embedded: &'a HashMap<&str, Vec<&'a KnownCue>>,
+    ) -> Self {
+        let existing = known.files.get(&file.rel_path);
+        let claimed = plan.claimed.contains(&file.rel_path);
+        let unchanged_file = existing.filter(|row| {
+            !row.hidden
+                && file.same_stamp(row.size, row.mtime_ms)
+                && file.same_display(known, row.id)
+        });
+        let previous_cuts = embedded
+            .get(file.rel_path.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        let current = previous_cuts
+            .iter()
+            .copied()
+            .filter(|cue| {
+                file.same_stamp(cue.size, cue.mtime_ms)
+                    && file.same_stamp(cue.cue_size, cue.cue_mtime_ms)
+                    && file.same_display(known, cue.id)
+            })
+            .collect();
+        Self {
+            file,
+            existing,
+            claimed,
+            unchanged_file,
+            previous_cuts,
+            current,
+            changed_supplement: plan.changed_supplements.contains(&file.rel_path),
+        }
+    }
+
+    fn tag_refresh_only(&self) -> bool {
+        !self.changed_supplement
+            && if self.current.is_empty() {
+                self.unchanged_file.is_some_and(|row| row.tags_pending)
+            } else {
+                self.current.len() == self.previous_cuts.len()
+                    && self.current.iter().any(|row| row.tags_pending)
+            }
+    }
+
+    fn needs_read(&self) -> bool {
+        !self.claimed
+            && !self.keeps_cuts()
+            && !(self
+                .unchanged_file
+                .is_some_and(|row| row.artists_complete && !row.tags_pending)
+                && !self.changed_supplement)
+    }
+
+    fn keeps_cuts(&self) -> bool {
+        !self.current.is_empty()
+            && self
+                .current
+                .iter()
+                .all(|row| row.artists_complete && !row.tags_pending)
+    }
+}
+
 pub(super) fn audio_error_code(error: &TagError) -> ScanErrorCode {
     match error {
         TagError::Panicked => ScanErrorCode::ReaderPanicked,
         _ => ScanErrorCode::AudioReadFailed,
     }
-}
-
-pub(super) fn read_audio(
-    _inner: &Inner,
-    path: &Path,
-    forced: Option<&'static Encoding>,
-) -> Result<TrackMeta, TagError> {
-    panic::catch_unwind(AssertUnwindSafe(|| {
-        #[cfg(all(test, feature = "desktop-fs"))]
-        if _inner.hooks.panic_audio_reader.lock().unwrap().as_deref() == Some(path) {
-            panic!("injected audio reader panic");
-        }
-        #[cfg(all(test, feature = "desktop-fs"))]
-        if _inner.hooks.fail_audio_read.lock().unwrap().as_deref() == Some(path) {
-            return Err(TagError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "temporary reader failure",
-            )));
-        }
-        read_track(path, forced)
-    }))
-    .unwrap_or_else(|_| Err(TagError::Panicked))
 }
 
 const DIAGNOSTIC_BYTES: usize = 1024;
@@ -756,8 +972,10 @@ pub(super) struct Scanner<'a> {
     pub(super) progress: ScanProgress,
     /// The first [`SCAN_ERROR_LIMIT`] errors.
     pub(super) first_errors: Vec<ScanError>,
+    pub(super) changed_tracks: &'a Mutex<BTreeSet<TrackId>>,
     /// Paths with an error so far (each is counted once).
     pub(super) diagnostics: crate::ScanDiagnostics,
+    pub(super) timing: ScanTiming,
     /// Distinct paths in this job; bool says processing (rather than just walking) reached it.
     pub(super) audio_paths: HashMap<(RootId, String), bool>,
     /// Shared for the entire scan, including later roots and coalesced passes.

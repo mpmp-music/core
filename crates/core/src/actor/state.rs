@@ -11,6 +11,9 @@ pub(super) struct LimitState {
 pub(super) struct OutputState {
     pub(super) output_events: Receiver<()>,
     pub(super) output_policy: policy::OutputPolicy,
+    /// A replacement made by the watchdog must deliver a callback before another
+    /// unattended recovery is allowed.
+    pub(super) waiting_for_rebuilt_callback: bool,
     pub(super) output_at: Option<(u64, u64)>,
     /// Submitted resume frame of a rebuilt stream before its first content callback.
     /// Kept separately from the public audible pause anchor in seek_hint.
@@ -42,6 +45,9 @@ pub(super) struct PlaybackState {
     pub(super) state: PlayState,
     pub(super) instances: HashMap<u64, Instance>,
     pub(super) next_instance: u64,
+    /// First instance authorized by the latest explicit Play, even if it
+    /// failed before queued events from the previous play could be read.
+    pub(super) play_floor: u64,
     /// The instance being heard.
     pub(super) playing: Option<Playing>,
     /// The instance the engine has been told comes next.
@@ -63,6 +69,13 @@ pub(super) struct PublicationState {
     pub(super) cause: Option<Origin>,
     /// The queue summary as last announced (`QueueChanged`).
     pub(super) announced_queue: QueueSummary,
+    /// A queue summary is read frequently. Resolve catalog labels once per queue revision.
+    pub(super) queue_context: RefCell<
+        Option<(
+            crate::contract::QueueRevision,
+            Option<crate::contract::QueueContextInfo>,
+        )>,
+    >,
 }
 
 pub(super) struct PersistenceState {
@@ -76,6 +89,8 @@ pub(super) struct AudioState {
     pub(super) volume: f32,
     pub(super) muted: bool,
     pub(super) replay_gain: ReplayGainSettings,
+    pub(super) loudness_policy: crate::contract::LoudnessPolicy,
+    pub(super) loudness_policy_selected: bool,
 }
 
 pub(super) struct ConfirmationState {
@@ -109,6 +124,9 @@ pub(super) struct AccessState {
 }
 
 pub(super) struct RequestState {
+    pub(super) backup: Option<Answer>,
+    pub(super) deferred_scans: Vec<Msg>,
+    pub(super) backup_thread: Option<std::thread::JoinHandle<()>>,
     /// Requests whose checks run off the actor, by id.
     pub(super) waiting: HashMap<u64, Waiting>,
     pub(super) next_waiting: u64,
@@ -124,19 +142,10 @@ pub(super) struct RootState {
 pub(super) struct WorkerState {
     /// The waveform thread; stopped (and joined) when the actor ends.
     pub(super) waveforms: WaveformWorker,
-    pub(super) loudness: crate::loudness_scan::LoudnessWorker,
-    pub(super) loudness_job: Option<(JobId, Origin)>,
+    pub(super) loudness: crate::loudness_scheduler::LoudnessWorker,
     pub(super) automatic_loudness: bool,
-    /// Something changed that an automatic pass should look at.
-    pub(super) automatic_dirty: bool,
     pub(super) awaiting_startup_scan: bool,
-    pub(super) automatic_job: Option<JobId>,
-    /// When to run a pass again: a track that failed is due, or a pass failed.
-    pub(super) automatic_retry_at: Option<Instant>,
-    /// Passes failed in a row (not tracks: those back off by themselves).
-    pub(super) automatic_failures: u32,
-    /// Rescan before that retry: a file was found changed or missing.
-    pub(super) automatic_rescan: bool,
+    pub(super) loudness_playback: Option<super::loudness::PlaybackKey>,
     /// The current and next tracks as last told to the waveform thread.
     pub(super) waveform_tracks: Vec<TrackId>,
     /// Running tag jobs, with the origin of the command that started each (its events

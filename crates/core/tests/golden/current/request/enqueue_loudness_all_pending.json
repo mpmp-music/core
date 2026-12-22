@@ -1,0 +1,10 @@
+{
+  "request_id": 84,
+  "idempotency_key": null,
+  "command": {
+    "type": "enqueue_loudness",
+    "scope": {
+      "type": "all_pending"
+    }
+  }
+}

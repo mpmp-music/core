@@ -28,7 +28,12 @@ pub(super) fn command_fingerprint(command: &Command) -> [u8; 32] {
     }
     let mut value = serde_json::to_value(command).expect("commands serialize");
     normalize(&mut value);
-    Sha256::digest(serde_json::to_vec(&value).expect("commands serialize")).into()
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&value).expect("commands serialize"));
+    if let Command::SetTheaudiodbKey { key } = command {
+        digest.update(key.0.as_bytes());
+    }
+    digest.finalize().into()
 }
 
 /// Results of requests with an idempotency key (contract guarantee 13). A result is

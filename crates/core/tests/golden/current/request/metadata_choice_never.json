@@ -1,0 +1,15 @@
+{
+  "request_id": 105,
+  "idempotency_key": null,
+  "command": {
+    "type": "set_metadata_choice",
+    "target": {
+      "type": "lyrics",
+      "track": 42
+    },
+    "expected_revision": "r7",
+    "choice": {
+      "type": "never"
+    }
+  }
+}

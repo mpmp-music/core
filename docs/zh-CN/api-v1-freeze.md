@@ -2,11 +2,11 @@
 
 # API 1.0 冻结规则
 
-API **1.0** 是 core 契约与主题宿主的完整公开基线，SDK 工具包为 **1.0.0**，应用为 **0.1.0**。core 的 `CONTRACT_VERSION` / `CONTRACT_MINOR` 是 API 号的唯一权威；desktop 从锁定的 Schema 派生同号信息。SDK 包 major/minor 与 API 一致，应用和数据库各自维护版本。
+API **1.0** 是 core 契约与主题宿主的首次公开基线。当前 API 是 **1.2**，仍在开发，还没有冻结，发布前可能继续调整。最近一个已冻结的版本是 **1.1**，SDK 工具包为 **1.1.0**。1.2 新增的内容见[变更记录](api-v1-changes.md#api-12开发中)。core 的 `CONTRACT_VERSION` / `CONTRACT_MINOR` 是 API 号的唯一权威；desktop 从锁定的 Schema 派生同号信息。SDK 包 major/minor 与已发布的 API 一致，应用和数据库各自维护版本。
 
 ## 冻结内容
 
-唯一冻结集是 `crates/core/tests/golden/v1.0/`：305 个当前消息示例及一份原字节 `contract.schema.json`，共 306 项。`frozen_manifest.rs` 按 UTF-8 相对路径稳定排序，独立钉住全部文件的原字节 SHA-256。普通测试只读；不调用生成器修复摘要。冻结根目录所有 `v*` 目录必须与 `FROZEN_SETS` 完全一致。
+冻结集为 `crates/core/tests/golden/v1.0/` 和 `v1.1/`。各自保存对应小版本的消息示例和 Schema 原始字节。API 1.2 还没有冻结集，示例放在 `current/`。`frozen_manifest.rs` 按 UTF-8 相对路径稳定排序，独立钉住全部文件的原字节 SHA-256。普通测试只读；不调用生成器修复摘要。冻结根目录所有 `v*` 目录必须与 `FROZEN_SETS` 完全一致。
 
 消息结构以 [Schema](../contract.schema.json) 为准，语义以 [guarantees](../../crates/core/src/guarantees.md) 为准。五个消息根共用 `$defs`；类型名、字段名、默认值、可空性、命令策略和限制也是契约。`Snapshot.features` 是实际能力清单，不能按 API minor 猜测平台或设备支持。
 
@@ -32,6 +32,6 @@ UPDATE_GOLDEN=1 cargo test --offline -p mpmp-core --test contract_golden golden_
 
 更新 desktop 锁定的 core 快照后，在 desktop 仓库根运行 `npm run gen:types --prefix apps/desktop/sdk`。
 
-本次首次公开重置已用校验后的 current 和 Schema 建立全新 `v1.0`；这项一次性授权到此结束。以后不得覆盖它或重算其摘要。未来 API 1.1 在保留 v1.0 原字节与摘要的前提下，新增 v1.1 及清单条目，再以无 UPDATE 环境运行全部守卫和变异自检。破坏性修改需要新 major 与独立冻结集，已有集合保留至明确停止支持该主版本。发布标签由维护者创建，目录名本身不证明标签已存在。
+本次首次公开重置已用校验后的 current 和 Schema 建立全新 `v1.0`；这项一次性授权到此结束。以后不得覆盖它或重算其摘要。API 1.1 已追加独立冻结集及清单条目。后续小版本同样追加，并以无 UPDATE 环境运行全部守卫和变异自检。破坏性修改需要新 major 与独立冻结集，已有集合保留至明确停止支持该主版本。发布标签由维护者创建，目录名本身不证明标签已存在。
 
 desktop 的 vendor 与 `core-contract.lock.json` 通过导出/更新工具生成，锁定真实 core revision、API 号与文件摘要；不在 monorepo 手改。数据库与其他持久化格式独立于 API 号，不随 API minor 自动重标或迁移。

@@ -121,6 +121,7 @@ fn gapless_frames_count_for_their_own_track() {
     // Asked once the next track has started, as core does.
     let rendered = rendered
         + h.render_until(
+            "TrackStarted(2)",
             |e| matches!(e, EngineEvent::TrackStarted { entry, .. } if *entry == EntryId(2)),
         )
         .len() as u64

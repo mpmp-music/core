@@ -146,6 +146,163 @@ fn cue_tracks(path: &std::path::Path) -> Vec<TrackRef> {
         .collect()
 }
 
+// Keep the header and seek table intact, but make one AAC packet extend
+// past EOF. Its exact read fails after the demuxer has successfully sought.
+fn truncated_aac_packet(dir: &std::path::Path, packet: usize) -> std::path::PathBuf {
+    let mut bytes = std::fs::read(fixture("sine44_full.m4a")).unwrap();
+    let stsz = bytes.windows(4).position(|w| w == b"stsz").unwrap();
+    let size = stsz + 16 + 4 * packet;
+    let length = bytes.len() as u32;
+    bytes[size..size + 4].copy_from_slice(&length.to_be_bytes());
+    let path = dir.join("truncated.m4a");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+// Keep EOS from waking the data wait while core responds to TrackFailed.
+struct Lease(crossbeam_channel::Receiver<()>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.recv_timeout(support::TIMEOUT);
+    }
+}
+
+fn broken_preroll(dir: &std::path::Path) -> Vec<TrackRef> {
+    let mut tracks = parts("flac");
+    // AAC prerolls two packets. Packet 10 decodes entirely before the
+    // requested CUE start, then packet 11 fails before B can be heard.
+    tracks[1] = track(2, &truncated_aac_packet(dir, 11));
+    tracks[1].range = Some(FrameRange {
+        start: 12 * 1024,
+        end: Some(40 * 1024),
+    });
+    tracks
+}
+
+#[test]
+fn replacing_failed_preroll_keeps_the_resampler_continuous() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracks = broken_preroll(dir.path());
+    let device = format(48_000, 2, SampleType::F32);
+    let mut h = Harness::new(device);
+    let (resume, closed) = crossbeam_channel::bounded(1);
+    let b = tracks[1].uri.clone();
+    h.engine.set_file_access(std::sync::Arc::new(move |uri| {
+        if *uri == b {
+            return Ok(Box::new(Lease(closed.clone())));
+        }
+        Ok(Box::new(()))
+    }));
+    h.engine.play(tracks[0].clone()).unwrap();
+    h.engine.set_next(Some(tracks[1].clone()));
+    let mut out = h.render_until("TrackFailed(2)", |e| {
+        matches!(
+            e,
+            EngineEvent::TrackFailed {
+                entry: EntryId(2),
+                ..
+            }
+        )
+    });
+    h.send_replacement(tracks[2].clone());
+    resume.send(()).unwrap();
+    out.extend(h.play_to_end());
+    let expected = Harness::new(device).play_queue(&[tracks[0].clone(), tracks[2].clone()]);
+    support::assert_samples_eq(&out, &expected, "resampled A followed by C");
+}
+
+#[test]
+fn truncated_cue_preroll_reports_failure_and_allows_the_next_track_to_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracks = broken_preroll(dir.path());
+    let mut h = Harness::new(format(44_100, 2, SampleType::F32));
+    let (entered, waiting) = crossbeam_channel::bounded(1);
+    let (release, gate) = crossbeam_channel::bounded(1);
+    let (resume, closed) = crossbeam_channel::bounded(1);
+    let b = tracks[1].uri.clone();
+    h.engine.set_file_access(std::sync::Arc::new(move |uri| {
+        if *uri == b {
+            entered.send(()).unwrap();
+            gate.recv_timeout(support::TIMEOUT).unwrap();
+            return Ok(Box::new(Lease(closed.clone())));
+        }
+        Ok(Box::new(()))
+    }));
+    h.engine.play(tracks[0].clone()).unwrap();
+    h.engine.set_next(Some(tracks[1].clone()));
+    waiting.recv_timeout(support::TIMEOUT).unwrap();
+    let mut out = Vec::new();
+    for _ in 0..A / support::CHUNK {
+        out.extend(h.render());
+    }
+    assert!(support::wait_until_buffered(&h, 259));
+    let status = h.engine.buffer_status().unwrap();
+    assert_eq!(
+        (status.played_frames, status.buffered_frames),
+        (36_864, 259)
+    );
+    assert!(!status.end_of_stream);
+    h.drain_events();
+    // Only release B once the harness has entered the wait for the next chunk.
+    h.before_wait = Some(Box::new(move || release.send(()).unwrap()));
+    let waiting_audio = h.render_until("TrackFailed(2)", |e| {
+        matches!(
+            e,
+            EngineEvent::TrackFailed {
+                entry: EntryId(2),
+                ..
+            }
+        )
+    });
+    assert!(waiting_audio.is_empty());
+    assert!(!h.engine.buffer_status().unwrap().end_of_stream);
+    // Match core's response to a failure of pending_next.
+    h.send_replacement(tracks[2].clone());
+    resume.send(()).unwrap();
+    out.extend(h.render_until("EndOfQueue(3)", |event| {
+        matches!(event, EngineEvent::EndOfQueue { entry: EntryId(3) })
+    }));
+    let started: Vec<_> = h
+        .seen
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::TrackStarted { entry, .. } => Some(*entry),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, [EntryId(1), EntryId(3)]);
+    let mut expected = sine(44_100, 0, A);
+    expected.extend(sine(44_100, B, FULL));
+    support::assert_samples_eq(&out, &expected, "A followed by C");
+    assert_eq!(h.engine.buffer_status().unwrap().underruns, 0);
+    assert!(matches!(
+        h.seen.last(),
+        Some(EngineEvent::EndOfQueue { entry: EntryId(3) })
+    ));
+}
+
+#[test]
+fn truncated_first_packet_after_seek_still_reports_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::new(format(44_100, 2, SampleType::F32));
+    h.engine
+        .play(track(1, &truncated_aac_packet(dir.path(), 100)))
+        .unwrap();
+    h.render_until("TrackStarted", |e| {
+        matches!(e, EngineEvent::TrackStarted { .. })
+    });
+    h.engine.seek(EntryId(1), 102 * 1024);
+    h.play_to_end();
+    assert!(h.seen.iter().any(|e| matches!(
+        e,
+        EngineEvent::TrackFailed {
+            entry: EntryId(1),
+            ..
+        }
+    )));
+}
+
 #[test]
 fn consecutive_ranges_of_one_file_are_seamless() {
     // Consecutive tracks of one image play as the image does, sample for sample, also
@@ -356,7 +513,7 @@ fn set_next_after_track_started_queues_after_that_track() {
     let p = parts("flac");
     h.engine.play(p[0].clone()).unwrap();
     h.engine.set_next(Some(p[1].clone()));
-    let mut out = h.render_until(|e| {
+    let mut out = h.render_until("TrackStarted(2)", |e| {
         matches!(
             e,
             EngineEvent::TrackStarted {

@@ -382,6 +382,7 @@ fn snapshot_features(core: &CoreHandle) -> Vec<String> {
     }
 }
 
+mod backup;
 mod playback;
 
 mod catalog;

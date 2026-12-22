@@ -16,13 +16,15 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{TimeBase, Timestamp};
 
-use crate::EngineError;
+use crate::{Channel, EngineError};
 
 /// Properties of the decoded stream, as far as the container tells us.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFormat {
     /// Short codec name, e.g. "FLAC", "MP3", "PCM".
     pub codec: &'static str,
+    /// Implementation that opened the codec.
+    pub decoder: &'static str,
     pub lossless: bool,
     pub sample_rate: u32,
     pub channels: u16,
@@ -40,6 +42,7 @@ pub(crate) enum Seek {
 
 /// One decoded packet: interleaved f32 in the caller's buffer, plus where it starts.
 pub(crate) struct Chunk {
+    pub channels: usize,
     /// Track frame of the first sample, when the container provides timestamps.
     pub start_frame: Option<i64>,
 }
@@ -68,8 +71,16 @@ pub(crate) struct Decoder {
     format: SourceFormat,
     /// Each channel's side, in buffer order.
     sides: Vec<Side>,
-    loudness_channels: Option<Vec<ebur128::Channel>>,
+    loudness_channels: Option<Vec<Channel>>,
     pub analysis_incomplete: bool,
+    /// A demuxer error ends the analysis pass. The caller checks coverage.
+    pub reader_error: Option<EngineError>,
+    pub stream_reset: bool,
+    /// End position from sample counts, excluding bitrate estimates.
+    pub declared_frames: Option<u64>,
+    /// None until a packet is skipped. Zero means no duration was reported.
+    pub skipped_frames: Option<u64>,
+    remix: Vec<f32>,
     // Declared last: all decoder/source fields close before the access lease is dropped.
     pub file_lease: Option<Box<dyn Send>>,
 }
@@ -205,13 +216,27 @@ impl Decoder {
             .channels
             .as_ref()
             .ok_or_else(|| EngineError::Unsupported("unknown channel layout".into()))?;
-        let channels = layout.count() as u16;
+        let channels = u16::try_from(layout.count())
+            .ok()
+            .filter(|&n| n != 0)
+            .ok_or_else(|| EngineError::Unsupported("invalid channel count".into()))?;
+        if sample_rate == 0 {
+            return Err(EngineError::Unsupported("invalid sample rate".into()));
+        }
         let sides = sides_of(layout);
         let loudness_channels = loudness_channels_of(layout);
         let codec_id = params.codec;
+        // A gapless MPEG header supplies both trim values. Without that
+        // evidence the MPEG demuxer may have estimated length from bitrate.
+        let declared_frames = frames.filter(|_| {
+            codec_id == CODEC_ID_FLAC
+                || (CODEC_ID_PCM_S32LE..=CODEC_ID_PCM_MULAW).contains(&codec_id)
+                || (codec_id == CODEC_ID_MP3 && track.delay.is_some() && track.padding.is_some())
+        });
         let (codec, lossless) = describe(codec_id);
         let format = SourceFormat {
             codec,
+            decoder: "symphonia",
             lossless,
             sample_rate,
             channels,
@@ -229,6 +254,11 @@ impl Decoder {
             sides,
             loudness_channels,
             analysis_incomplete: false,
+            reader_error: None,
+            stream_reset: false,
+            declared_frames,
+            skipped_frames: None,
+            remix: Vec::new(),
             file_lease: None,
         })
     }
@@ -238,7 +268,7 @@ impl Decoder {
     }
 
     /// BS.1770 weights in source buffer order, when every position is understood.
-    pub fn loudness_channels(&self) -> Option<&[ebur128::Channel]> {
+    pub fn loudness_channels(&self) -> Option<&[Channel]> {
         self.loudness_channels.as_deref()
     }
 
@@ -250,6 +280,30 @@ impl Decoder {
     /// Decodes the next packet of the selected track, replacing `out` with interleaved f32
     /// samples. Returns `Ok(None)` at end of stream.
     pub fn next_chunk(&mut self, out: &mut Vec<f32>) -> Result<Option<Chunk>, EngineError> {
+        let Some(mut chunk) = self.read_chunk(out, false)? else {
+            return Ok(None);
+        };
+        self.map_to_initial(out, &mut chunk);
+        Ok(Some(chunk))
+    }
+
+    pub fn map_to_initial(&mut self, out: &mut Vec<f32>, chunk: &mut Chunk) {
+        let initial = usize::from(self.format.channels);
+        if chunk.channels != initial {
+            remix_pcm(out, chunk.channels, initial, &mut self.remix);
+            std::mem::swap(out, &mut self.remix);
+            chunk.channels = initial;
+        }
+    }
+
+    /// Only offline loudness may accept a truncated prefix, and only after
+    /// the trimmer has emitted PCM for this range. Playback needs the error
+    /// even if a preroll packet decoded successfully before a CUE boundary.
+    pub fn read_chunk(
+        &mut self,
+        out: &mut Vec<f32>,
+        allow_truncation: bool,
+    ) -> Result<Option<Chunk>, EngineError> {
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(Some(packet)) => packet,
@@ -257,6 +311,14 @@ impl Decoder {
                 // Chained Ogg streams: rebuilding the decoder mid-stream is later work.
                 Err(SymphoniaError::ResetRequired) => {
                     self.analysis_incomplete = true;
+                    self.stream_reset = true;
+                    self.reader_error =
+                        Some(EngineError::Decode("reader requires stream reset".into()));
+                    return Ok(None);
+                }
+                Err(err) if allow_truncation => {
+                    self.analysis_incomplete = true;
+                    self.reader_error = Some(EngineError::Decode(format!("packet reader: {err}")));
                     return Ok(None);
                 }
                 Err(err) => return Err(EngineError::Decode(err.to_string())),
@@ -270,24 +332,49 @@ impl Decoder {
             let start_frame = self
                 .ts_to_frames(packet.pts)
                 .map(|pts| pts + self.ts_to_frames_dur(packet.trim_start.get()));
+            // Symphonia 0.6 pins the MPEG decoder output buffer to its first
+            // frame, even across reset(). Reopen it on a mono/stereo switch
+            // (channel mode 11 is mono) before it rejects the whole new run.
+            if matches!(self.codec, CODEC_ID_MP1 | CODEC_ID_MP2 | CODEC_ID_MP3)
+                && let Some(&mode) = packet.data.get(3)
+            {
+                let previous = self.decoder.last_decoded().spec().channels().count();
+                if previous != 0 && (previous == 1) != (mode >> 6 == 3) {
+                    self.decoder = symphonia::default::get_codecs()
+                        .make_audio_decoder(
+                            self.decoder.codec_params(),
+                            &AudioDecoderOptions::default(),
+                        )
+                        .map_err(unsupported)?;
+                    self.analysis_incomplete = true;
+                }
+            }
             match self.decoder.decode(&packet) {
                 Ok(buf) => {
                     let channels = buf.spec().channels().count();
-                    if channels != usize::from(self.format.channels) {
-                        return Err(EngineError::Decode(format!(
-                            "channel count changed mid-stream ({} -> {channels})",
-                            self.format.channels
-                        )));
-                    }
                     out.resize(buf.samples_interleaved(), 0.0);
                     buf.copy_to_slice_interleaved(&mut out[..]);
+                    self.analysis_incomplete |= channels != usize::from(self.format.channels);
+                    self.analysis_incomplete |= sanitize_pcm(out, channels)?;
                     if !out.is_empty() {
-                        return Ok(Some(Chunk { start_frame }));
+                        return Ok(Some(Chunk {
+                            start_frame,
+                            channels,
+                        }));
                     }
+                }
+                Err(err) if allow_truncation && unexpected_eof(&err) => {
+                    self.analysis_incomplete = true;
+                    self.reader_error =
+                        Some(EngineError::Decode(format!("truncated packet: {err}")));
+                    return Ok(None);
                 }
                 // A corrupt packet: skip it, as every mainstream player does.
                 Err(SymphoniaError::DecodeError(err)) => {
                     self.analysis_incomplete = true;
+                    let lost = self.ts_to_frames_dur(packet.dur.get()).max(0) as u64;
+                    let skipped = self.skipped_frames.get_or_insert(0);
+                    *skipped = skipped.saturating_add(lost);
                     tracing::warn!("skipping undecodable packet: {err}");
                 }
                 Err(err) => return Err(EngineError::Decode(err.to_string())),
@@ -307,6 +394,26 @@ impl Decoder {
         }
     }
 
+    /// Analysis gives Layer III enough packets to refill even a full bit reservoir
+    /// at the minimum legal bitrate, then allows the usual playback warm-up.
+    pub fn loudness_preroll_frames(&self) -> u64 {
+        let preroll = self.preroll_frames();
+        if self.codec != CODEC_ID_MP3 {
+            return preroll;
+        }
+        let rate = u64::from(self.format.sample_rate);
+        let mono = self.format.channels == 1;
+        let (samples, min_bits_per_sec, reservoir_bytes, side_info_bytes) = if rate >= 32_000 {
+            (1152, 32_000, 511u64, if mono { 17 } else { 32 })
+        } else {
+            (576, 8_000, 255, if mono { 9 } else { 17 })
+        };
+        // Packet padding only adds space. Allow four header bytes and two CRC bytes.
+        let packet_bytes = samples * (min_bits_per_sec / 8) / rate;
+        let payload_bytes = packet_bytes.saturating_sub(6 + side_info_bytes).max(1);
+        preroll + reservoir_bytes.div_ceil(payload_bytes) * samples
+    }
+
     /// Seeks to at most `frame` (track frames). Returns the frame actually reached, or
     /// `Seek::PastEnd` when `frame` is at or beyond the end of the track, which the
     /// caller treats like reaching the end rather than as an error. The caller discards
@@ -316,7 +423,13 @@ impl Decoder {
         if self.format.frames.is_some_and(|total| frame >= total) {
             return Ok(Seek::PastEnd);
         }
-        let target = frame.saturating_sub(self.preroll_frames());
+        self.seek_to_frame(frame.saturating_sub(self.preroll_frames()))
+    }
+
+    /// Seek to the caller's chosen preroll start. A container's reported length
+    /// can differ from the decoded length (e.g. AAC in MP4), so let the demuxer
+    /// decide whether this position can be reached.
+    pub fn seek_to_frame(&mut self, target: u64) -> Result<Seek, EngineError> {
         let ts = self.frames_to_ts(target);
         let seeked = match self.reader.seek(
             SeekMode::Accurate,
@@ -366,6 +479,44 @@ impl Decoder {
     }
 }
 
+fn unexpected_eof(error: &SymphoniaError) -> bool {
+    matches!(error, SymphoniaError::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
+/// Sanitize before mixing so a bad sample cannot poison its partner.
+fn sanitize_pcm(samples: &mut Vec<f32>, channels: usize) -> Result<bool, EngineError> {
+    if channels == 0 {
+        return Err(EngineError::Decode("decoded packet has no channels".into()));
+    }
+    let tail = samples.len() % channels;
+    samples.truncate(samples.len() - tail);
+    let mut incomplete = tail != 0;
+    for sample in samples.iter_mut() {
+        if !sample.is_finite() {
+            *sample = 0.0;
+            incomplete = true;
+        }
+    }
+    Ok(incomplete)
+}
+
+/// Playback and waveform keep the initial layout. Averaging avoids clipping
+/// correlated full-scale stereo. The meter uses the channels before this mix.
+pub(crate) fn remix_pcm(samples: &[f32], from: usize, to: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if (from, to) == (2, 1) {
+        out.extend(
+            samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[l, r]| l * 0.5 + r * 0.5),
+        );
+    } else {
+        crate::dsp::map_channels(samples, from, to, out);
+    }
+}
+
 /// The side of each channel of `layout`, in buffer order (the order of the position bits).
 /// Channels without positions are taken in the standard WAVE order (front left, front
 /// right, centre, LFE, rear left, rear right …), which is what most files with more than two
@@ -400,8 +551,7 @@ fn sides_of(layout: &Channels) -> Vec<Side> {
 
 /// Only map positions whose BS.1770 weighting is unambiguous. Do not reuse the
 /// coarse waveform downmix roles (wide/height channels have different meanings).
-fn loudness_channels_of(layout: &Channels) -> Option<Vec<ebur128::Channel>> {
-    use ebur128::Channel;
+fn loudness_channels_of(layout: &Channels) -> Option<Vec<Channel>> {
     let map = |p: Position| -> Option<Channel> {
         if p == Position::FRONT_LEFT {
             Some(Channel::Left)
@@ -647,5 +797,23 @@ mod id3_compatibility_tests {
                 "strict case {case}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pcm_tests {
+    use super::*;
+
+    #[test]
+    fn maps_to_original_layout_and_discards_only_the_incomplete_frame() {
+        let mut scratch = vec![];
+        remix_pcm(&[0.25, -0.5], 1, 2, &mut scratch);
+        assert_eq!(scratch, [0.25, 0.25, -0.5, -0.5]);
+        remix_pcm(&[0.0, 0.5, 1.0, 1.0, 1.0, -1.0], 2, 1, &mut scratch);
+        assert_eq!(scratch, [0.25, 1.0, 0.0]);
+        let mut tail = vec![0.5, 0.5, 0.99];
+        assert!(sanitize_pcm(&mut tail, 2).unwrap());
+        assert_eq!(tail, [0.5, 0.5]);
+        assert!(!sanitize_pcm(&mut tail, 2).unwrap());
     }
 }

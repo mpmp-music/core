@@ -1,0 +1,18 @@
+{
+  "seq": 107,
+  "origin": {
+    "type": "ui"
+  },
+  "event": {
+    "type": "metadata_changed",
+    "target": {
+      "type": "artist_image",
+      "view": "person",
+      "name": "Miren Dalen"
+    },
+    "revision": "r-artist-choice",
+    "state": "ready",
+    "job": null,
+    "stage": null
+  }
+}

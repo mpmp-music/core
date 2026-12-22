@@ -8,11 +8,20 @@ publish.workspace = true
 [features]
 default = ["desktop-fs"]
 desktop-fs = ["dep:mpmp-fs-desktop", "mpmp-library/desktop-fs"]
+online-metadata = ["dep:tokio", "dep:httpdate", "dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:unicode-general-category"]
 
 [dependencies]
+unicode-normalization.workspace = true
+unicode-general-category = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"], optional = true }
+httpdate = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+tempfile.workspace = true
 mpmp-storage.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 schemars.workspace = true
 fastrand.workspace = true
 mpmp-engine.workspace = true
@@ -27,6 +36,8 @@ mpmp-library = { workspace = true, default-features = false }
 mpmp-fs-desktop = { workspace = true, optional = true }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
+mpmp-engine = { workspace = true, features = ["test-support"] }
 mpmp-test-support = { workspace = true, features = ["core"] }
 hound.workspace = true
 lofty.workspace = true
@@ -81,3 +92,14 @@ required-features = ["desktop-fs"]
 name = "contract_golden"
 path = "tests/contract_golden/main.rs"
 required-features = ["desktop-fs"]
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+
+[[test]]
+name = "metadata"
+path = "tests/metadata/main.rs"
+required-features = ["desktop-fs", "online-metadata"]

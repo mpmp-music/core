@@ -1,5 +1,5 @@
 {
-  "request_id": 57,
+  "request_id": 58,
   "idempotency_key": "ui-tags-1",
   "command": {
     "type": "edit_tags",

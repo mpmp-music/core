@@ -1,0 +1,19 @@
+{
+  "seq": 106,
+  "origin": {
+    "type": "ui"
+  },
+  "event": {
+    "type": "job_finished",
+    "job": 1792500000019,
+    "kind": "metadata",
+    "outcome": {
+      "type": "completed",
+      "report": {
+        "type": "metadata",
+        "state": "needs_choice",
+        "candidate_count": 1
+      }
+    }
+  }
+}

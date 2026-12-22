@@ -1,11 +1,76 @@
 use super::*;
-use crate::gain;
+use crate::contract::GainDataSource;
+use crate::gain::{self, GainSource};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum GainChangeReason {
+    Settings,
+    SmartQueue,
+    LibraryRefresh,
+    LoudnessRefresh,
+    TagEdit,
+}
+
+fn replay_gain_db(gain: Option<TrackGain>) -> f32 {
+    gain.map_or(0.0, |gain| gain.db)
+}
+
+fn gain_source(gain: Option<TrackGain>) -> &'static str {
+    match gain {
+        None => "none",
+        Some(gain) if gain.provenance == GainDataSource::Automatic => "measured",
+        Some(gain) => match gain.source {
+            GainSource::Track => "track",
+            GainSource::Album => "album",
+            GainSource::Untagged => "untagged",
+        },
+    }
+}
 
 impl Actor {
     pub(super) fn audio_changed(&mut self) {
-        self.engine.set_volume(self.master_volume());
+        let before = self.engine.volume();
+        let after = self.master_volume();
+        self.engine.set_volume(after);
+        if before != after
+            && let Some(playing) = &self.playback.playing
+            && let Some(i) = self.playback.instances.get(&playing.instance)
+            && i.start_announced
+        {
+            tracing::info!(
+                instance = playing.instance,
+                queue_entry = i.entry.0,
+                track = i.track.id.0,
+                stage = "master_volume",
+                reason = ?GainChangeReason::Settings,
+                old_gain_db = 20.0 * before.log10(),
+                new_gain_db = 20.0 * after.log10(),
+                muted = self.audio.muted,
+                "playback gain changed"
+            );
+        }
         self.persistence.dirty = true;
         self.emit_state();
+    }
+
+    pub(super) fn log_track_start_gain(&self, instance: u64, i: &Instance) {
+        let replay_gain_db = replay_gain_db(i.gain);
+        let master_volume = self.master_volume();
+        let master_volume_db = 20.0 * master_volume.log10();
+        tracing::info!(
+            instance,
+            queue_entry = i.entry.0,
+            track = i.track.id.0,
+            gain_db = replay_gain_db + master_volume_db,
+            replay_gain_db,
+            source = gain_source(i.gain),
+            scope = ?i.gain.map(|gain| gain.source),
+            replay_gain_mode = ?self.audio.replay_gain.mode,
+            master_volume,
+            master_volume_db,
+            muted = self.audio.muted,
+            "track started with gain"
+        );
     }
 
     /// The renderer's master multiplier: the slider, or 0 when muted.
@@ -17,17 +82,13 @@ impl Actor {
         }
     }
 
-    /// Re-derives the ReplayGain of what is playing and what comes next after a settings
-    /// change; the engine applies it to audio not yet buffered.
-    pub(super) fn regain(&mut self) {
-        let live: Vec<u64> = self
-            .playback
-            .playing
-            .as_ref()
-            .map(|p| p.instance)
+    /// Re-derives ReplayGain for loaded tracks. The engine applies it to new buffer writes.
+    pub(super) fn regain_loaded(&mut self, keep_current: bool, reason: GainChangeReason) {
+        let playing = self.playback.playing.as_ref().map(|p| p.instance);
+        let live = playing
+            .filter(|_| !keep_current)
             .into_iter()
-            .chain(self.playback.pending_next)
-            .collect();
+            .chain(self.playback.pending_next);
         for instance in live {
             let Some(i) = self.playback.instances.get(&instance) else {
                 continue;
@@ -41,6 +102,22 @@ impl Actor {
                 mpmp_engine::EntryId(instance),
                 gain.map_or(1.0, TrackGain::linear),
             );
+            let old_gain_db = replay_gain_db(i.gain);
+            let new_gain_db = replay_gain_db(gain);
+            if playing == Some(instance) && i.start_announced && old_gain_db != new_gain_db {
+                tracing::info!(
+                    instance,
+                    queue_entry = i.entry.0,
+                    track = i.track.id.0,
+                    stage = "replay_gain",
+                    ?reason,
+                    old_gain_db,
+                    new_gain_db,
+                    source = gain_source(gain),
+                    replay_gain_mode = ?self.audio.replay_gain.mode,
+                    "playback gain changed"
+                );
+            }
             if let Some(i) = self.playback.instances.get_mut(&instance) {
                 i.gain = gain;
             }
@@ -49,7 +126,7 @@ impl Actor {
 
     pub(super) fn regain_if_smart(&mut self) {
         if self.audio.replay_gain.mode == ReplayGainMode::Smart {
-            self.regain();
+            self.regain_loaded(false, GainChangeReason::SmartQueue);
         }
     }
 

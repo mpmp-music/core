@@ -15,7 +15,7 @@ use mpmp_media_io::MediaUri;
 
 use crate::cover::thumbnail::ThumbnailCache;
 
-use crate::cover::{CoverArt, read_cover};
+use crate::cover::CoverArt;
 
 use crate::db::pool::ReadPool;
 
@@ -28,8 +28,8 @@ use crate::lyrics::Lyrics;
 use crate::lyrics::find::read_lyrics;
 
 use crate::playlist::{
-    self, M3uReport, PlaylistEntry, PlaylistId, PlaylistItemId, PlaylistKind, PlaylistSummary,
-    SmartCounts,
+    self, M3uReport, PlaylistEntry, PlaylistId, PlaylistItemId, PlaylistKind, PlaylistStatsCache,
+    PlaylistSummary,
 };
 
 use crate::ratings::{self, Field as UserField};
@@ -65,7 +65,7 @@ use crate::{Damage, Invalid, LibraryError, NotFound, Result, db::schema, playlis
 pub struct OpenOptions {
     /// Per-instance file storage. `None` selects the default desktop backend.
     pub storage: Option<mpmp_storage::StorageBackends>,
-    /// Whether baseline development v13 may be backed up and relabeled. New databases
+    /// Whether an existing database may be migrated or baseline development v13 relabeled. New databases
     /// are always initialized; development 1–12 cannot be migrated by this build.
     pub migrate: bool,
 }
@@ -97,6 +97,7 @@ pub struct Library {
 }
 
 pub(crate) struct Inner {
+    pub backup_dir: PathBuf,
     closing: Arc<AtomicBool>,
     closed: OnceLock<Result<(), Arc<LibraryError>>>,
     file_jobs: Arc<file_jobs::FileJobs>,
@@ -106,16 +107,21 @@ pub(crate) struct Inner {
     pub writer: Writer,
     /// Shared by the writer and the pool: whether the database was found damaged.
     pub damage: Damage,
-    pub smart_counts: SmartCounts,
+    pub playlist_stats: PlaylistStatsCache,
+    pub loudness_writes: Mutex<(u64, Option<TrackId>)>,
     pub scan_state: Mutex<ScanState>,
     /// Observed whole-file CUE supplements and their confirmation by the writer.
     pub cue_supplements: Mutex<std::collections::HashMap<(RootId, String), scan::SupplementStamp>>,
+    pub provider_sheets: Mutex<scan::ProviderSheets>,
     /// Resolved sidecar ownership, including first imports without any database CUE rows yet.
     pub cue_dependencies:
         Mutex<std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<PathBuf>>>,
     pub file_access: Arc<crate::lease::FileAccess>,
     /// Cover thumbnails, in a `covers` folder next to the database.
     pub thumbnails: ThumbnailCache,
+    pub custom_artist_images: crate::metadata::artist_store::ArtistImageStore,
+    pub artist_images: crate::metadata::artist_store::ArtistImageStore,
+    pub lyrics_cache: Mutex<PathBuf>,
     /// Track waveforms, in a `waveforms` folder next to the database.
     pub waveforms: WaveformCache,
     /// Held by the running tag job: they run one at a time.
@@ -231,6 +237,7 @@ pub(crate) struct TestHooks {
     pub fail_walk: Mutex<Option<PathBuf>>,
     pub fail_walk_after: Mutex<Option<PathBuf>>,
     pub scan_file: Mutex<Option<Arc<ScanFileHook>>>,
+    pub scan_audio_opened: Mutex<Option<Arc<ScanFileHook>>>,
     /// Runs after a successful audio read in the whole-file scan loop.
     pub after_scan_audio_read: Mutex<Option<Arc<ScanFileHook>>>,
     pub scan_before_walk: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -264,7 +271,7 @@ impl Library {
     }
 
     /// Opens or creates the database (including parent folders), recognizing published
-    /// schema 1 or backing up and relabeling baseline development v13 with the desktop backend. Without `desktop-fs`, use
+    /// schemas or backing up and relabeling baseline development v13 with the desktop backend. Without `desktop-fs`, use
     /// [`Self::open_with`] to supply storage explicitly.
     pub fn open(db_path: &Path) -> Result<Library> {
         Self::open_with(db_path, OpenOptions::default())
@@ -272,7 +279,7 @@ impl Library {
 
     /// Opens a library with explicit storage and migration options.
     ///
-    /// With `migrate: false`, an existing database must already be published schema 1;
+    /// With `migrate: false`, an existing database must already use the current schema;
     /// a missing database is initialized normally. Development 1–12 and early v13 variants
     /// are always refused. Storage is validated before database access.
     pub fn open_with(db_path: &Path, options: OpenOptions) -> Result<Library> {
@@ -322,6 +329,7 @@ impl Library {
         .map_err(crate::db::open_error)?;
         let library = Library {
             inner: Arc::new(Inner {
+                backup_dir: db_path.with_file_name("restore-backups"),
                 storage,
                 writer,
                 pool: ReadPool::new(db_path, damage.clone(), closing.clone()),
@@ -330,12 +338,21 @@ impl Library {
                 file_jobs: Arc::default(),
                 close_progress,
                 damage,
-                smart_counts: SmartCounts::new(data_version),
+                playlist_stats: PlaylistStatsCache::new(data_version),
+                loudness_writes: Mutex::default(),
                 scan_state: Mutex::default(),
                 cue_dependencies: Mutex::default(),
                 cue_supplements: Mutex::default(),
+                provider_sheets: Mutex::default(),
                 file_access: Arc::default(),
                 thumbnails: ThumbnailCache::new(db_path.with_file_name("covers")),
+                custom_artist_images: crate::metadata::artist_store::ArtistImageStore::custom(
+                    db_path.with_file_name("artist-images").join("custom"),
+                ),
+                artist_images: crate::metadata::artist_store::ArtistImageStore::new(
+                    db_path.with_file_name("artist-images"),
+                ),
+                lyrics_cache: Mutex::new(db_path.with_file_name("lyrics").join("cache")),
                 waveforms: WaveformCache::new(db_path.with_file_name("waveforms")),
                 tag_jobs: Mutex::new(()),
                 file_namespace_epoch: AtomicU64::new(0),
@@ -348,6 +365,32 @@ impl Library {
         crate::tags::job::intents::recover_inner(&library.inner)?;
         crate::tags::job::intents::clean_interrupted_probes(&library.inner);
         crate::cover::job::refresh_recovery_flag(&library.inner);
+        if library
+            .inner
+            .lyrics_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exists()
+        {
+            let _ = library.prune_lyrics_cache(now_ms());
+        }
+        library.queue_legacy_artist_evidence()?;
+        if let Err(err) = library.carry_group_pages_to_people() {
+            tracing::warn!(%err, "artist pages were not carried over to people; next open retries");
+        }
+        let _ = library.prune_artist_images(now_ms());
+        library.inner.writer.run(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO meta(key,value) VALUES('backup_library_id',random())",
+                [],
+            )?;
+            Ok(())
+        })?;
+        // A committed restore still needs its previous pictures until its
+        // state files have been published by core startup.
+        if !library.backup_directory().join(".transaction").exists() {
+            let _ = library.prune_custom_artist_images();
+        }
         Ok(library)
     }
 
@@ -991,6 +1034,7 @@ mod tests {
             tracks: vec![],
             playlists: vec![],
             roots: roots.clone(),
+            albums: false,
         });
         for root in roots {
             assert!(!library.root_released(root));

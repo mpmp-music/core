@@ -13,6 +13,9 @@ use mpmp_engine::{NullOutput, NullOutputHandle};
 use mpmp_media_io::{FileResolver, MediaUri, SourceResolver};
 use std::path::Path;
 
+mod broken_next;
+mod transport;
+
 #[test]
 fn paused_navigation_previous_restarts_after_the_pause_fade() {
     let file = tempfile::NamedTempFile::with_suffix(".wav").unwrap();
@@ -176,6 +179,7 @@ fn stopped_navigation_never_opens_output_or_resolves_files_and_retires_old_start
         signal_path: mpmp_engine::SignalPath::new(
             &mpmp_engine::SourceFormat {
                 codec: "flac",
+                decoder: "symphonia",
                 sample_rate: 44_100,
                 channels: 2,
                 bits_per_sample: Some(16),
@@ -527,11 +531,13 @@ fn paused_navigation_async_failure_keeps_successor_silent_and_out_of_history() {
             .unwrap();
         let selected = actor.playback.playing.as_ref().unwrap().instance;
         let failure = EngineEvent::TrackFailed {
+            kind: mpmp_engine::FailureKind::Decode,
+            has_audio: false,
             entry: mpmp_engine::EntryId(selected),
             reason: "decoder failed after opening".into(),
         };
         if frozen {
-            let mut batch = actor.engine.freeze_output();
+            let mut batch = actor.engine.freeze_queue();
             batch.events.push(failure);
             actor.reduce_frozen(batch, PlayState::Paused);
         } else {
@@ -590,6 +596,7 @@ fn paused_navigation_closed_output_seek_resume_and_late_prefetch() {
             signal_path: mpmp_engine::SignalPath::new(
                 &mpmp_engine::SourceFormat {
                     codec: "flac",
+                    decoder: "symphonia",
                     sample_rate: 44_100,
                     channels: 2,
                     bits_per_sample: Some(16),
@@ -696,10 +703,12 @@ impl Activation {
 
 #[derive(Default)]
 struct CatalogStub {
+    unavailable: Mutex<Vec<TrackId>>,
     before_tracks: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     plays: Mutex<Vec<PlayRecord>>,
     uri_calls: std::sync::atomic::AtomicUsize,
     short_first: std::sync::atomic::AtomicBool,
+    ranges: Mutex<HashMap<TrackId, mpmp_engine::FrameRange>>,
     panic_drain: std::sync::atomic::AtomicBool,
     root_undo: std::sync::atomic::AtomicBool,
     uris: Mutex<HashMap<TrackId, MediaUri>>,
@@ -718,7 +727,7 @@ impl crate::catalog::Browse for CatalogStub {
             .map(|id| TrackInfo {
                 id: *id,
                 title: format!("song {}", id.0),
-                available: true,
+                available: !self.unavailable.lock().unwrap().contains(id),
                 sample_rate: Some(44_100),
                 duration_ms: Some(*self.durations.lock().unwrap().get(id).unwrap_or(&2000)),
                 ..Default::default()
@@ -727,6 +736,9 @@ impl crate::catalog::Browse for CatalogStub {
     }
 
     fn frame_range(&self, id: TrackId) -> Result<Option<mpmp_engine::FrameRange>, ContractError> {
+        if let Some(range) = self.ranges.lock().unwrap().get(&id) {
+            return Ok(Some(*range));
+        }
         Ok(
             (id == TrackId(1) && self.short_first.load(std::sync::atomic::Ordering::Acquire))
                 .then_some(mpmp_engine::FrameRange {
@@ -808,6 +820,7 @@ impl crate::catalog::Actions for CatalogStub {
             tracks: vec![],
             playlists: vec![],
             roots: vec![RootId(1), RootId(2)],
+            albums: false,
             rescan: false,
         })
     }
@@ -837,6 +850,7 @@ impl crate::catalog::PlaybackHistory for CatalogStub {
 }
 
 struct Device {
+    transport: Option<transport::FakeTransport>,
     discovery_cancel_hook:
         Option<Arc<dyn Fn(mpmp_engine::output_task::Cancellation) + Send + Sync>>,
     capability_hook: Option<Arc<dyn Fn(mpmp_engine::output_task::Cancellation) + Send + Sync>>,
@@ -867,6 +881,10 @@ struct Device {
 struct Backend(Arc<Mutex<Device>>);
 
 impl OutputBackend for Backend {
+    fn controls_stream_transport(&self) -> bool {
+        self.0.lock().unwrap().transport.is_some()
+    }
+
     fn watch_output(&mut self, sink: OutputEventSink) -> Result<(), OutputError> {
         self.0.lock().unwrap().watcher = Some(sink);
         Ok(())
@@ -994,6 +1012,9 @@ impl OutputBackend for Backend {
                 }
                 return Err(OutputError::NoDevice);
             }
+            if let Some(transport) = &mut device.transport {
+                transport.opened(request.start_paused);
+            }
             if std::mem::take(&mut device.loss_on_open) {
                 device.watcher.as_ref().unwrap().report_route(RouteFacts {
                     headphones_disconnected: true,
@@ -1051,6 +1072,15 @@ impl OutputStream for ClosingStream {
     fn format(&self) -> StreamFormat {
         self.inner.format()
     }
+    fn set_running(&mut self, running: bool) -> Result<(), OutputError> {
+        self.device
+            .lock()
+            .unwrap()
+            .transport
+            .as_mut()
+            .unwrap()
+            .set_running(running)
+    }
 }
 
 impl Drop for ClosingStream {
@@ -1092,6 +1122,7 @@ fn actor_with_clock(
     playback_clock: Arc<dyn mpmp_engine::SuspendClock>,
 ) -> (Actor, Arc<Mutex<Device>>, Arc<CatalogStub>) {
     let device = Arc::new(Mutex::new(Device {
+        transport: None,
         discovery_cancel_hook: None,
         capability_hook: None,
         discovery_failures: 0,
@@ -1121,20 +1152,30 @@ fn actor_with_clock(
     let catalog_trait: Arc<dyn Catalog> = catalog.clone();
     let (tx, rx) = crossbeam_channel::unbounded();
     let analysis = Arc::new(crate::loudness_scan::Analysis::new(Duration::from_secs(1)));
+    let warming = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let waveforms = WaveformWorker::start(
         source.clone(),
         catalog_trait.clone(),
         tx.clone(),
         analysis.clone(),
-        false,
+        warming.clone(),
     )
     .unwrap();
-    let loudness = crate::loudness_scan::LoudnessWorker::new(
+    let loudness = crate::loudness_scheduler::LoudnessWorker::new(
         source.clone(),
         catalog_trait.clone(),
         tx.clone(),
         analysis,
-    );
+        warming,
+        crate::loudness_scheduler::Options {
+            grant_retry: std::time::Duration::from_secs(60),
+            automatic: false,
+            exclude_tags: false,
+            rates: Default::default(),
+            policy: Default::default(),
+        },
+    )
+    .unwrap();
     let mut engine = Engine::new(
         Box::new(Backend(device.clone())),
         source,
@@ -1144,18 +1185,29 @@ fn actor_with_clock(
     engine.set_playback_deadline(playback_deadline.clone());
     let mut actor = Actor::new(
         rx,
-        tx,
+        tx.clone(),
         engine,
         Parts {
+            metadata: MetadataJobs::new(
+                crate::metadata::Shared::new(None, &Default::default()),
+                Default::default(),
+                catalog_trait.as_ref(),
+                tx.clone(),
+            )
+            .unwrap(),
             job_history: Arc::default(),
             root_access: Arc::default(),
             catalog: catalog_trait,
             published: Arc::new(ArcSwap::from_pointee(Published {
-                snapshot: empty_snapshot(mpmp_storage::WriteCapabilities {
-                    durable_replace: true,
-                    legacy_tag_write: true,
-                }),
+                snapshot: empty_snapshot(
+                    mpmp_storage::WriteCapabilities {
+                        durable_replace: true,
+                        legacy_tag_write: true,
+                    },
+                    false,
+                ),
                 queue: Arc::default(),
+                sleep_deadline: None,
             })),
             state_file: None,
             permissions: Arc::new(Mutex::new(Permissions::new(Default::default(), 0).0)),
@@ -1165,6 +1217,7 @@ fn actor_with_clock(
             problems: Vec::new(),
             waveforms,
             loudness,
+            loudness_policy: Default::default(),
             automatic_loudness: false,
             playback_clock,
             playback_deadline,
@@ -1231,6 +1284,34 @@ fn output_timer(actor: &mut Actor) {
         .expect("output timer missing");
     actor.epoch -= Duration::from_millis(due.saturating_sub(actor.now_ms()));
     actor.poll_output();
+}
+
+#[test]
+fn repeat_and_shuffle_save_before_the_next_checkpoint() {
+    use crate::state_file::SavedRepeat;
+
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let path = dir.path().join("state.json");
+    let (mut actor, _, _) = actor();
+    actor.persistence.state_file = Some(StateFile::new(&path));
+    actor.command_set_repeat(RepeatMode::One).unwrap();
+    actor.persistence.state_file.as_mut().unwrap().finish();
+    assert_eq!(
+        StateFile::new(&path).load().queue.repeat,
+        Some(SavedRepeat::One)
+    );
+
+    actor.command_set_repeat(RepeatMode::Off).unwrap();
+    actor.command_set_shuffle(true).unwrap();
+    actor.persistence.state_file.as_mut().unwrap().finish();
+    let saved = StateFile::new(&path).load().queue;
+    assert_eq!(saved.repeat, Some(SavedRepeat::Off));
+    assert!(saved.shuffle);
+
+    let last_save = actor.persistence.last_save;
+    assert!(!actor.command_set_repeat(RepeatMode::Off).unwrap());
+    assert!(!actor.command_set_shuffle(true).unwrap());
+    assert_eq!(actor.persistence.last_save, last_save);
 }
 
 #[test]
@@ -2140,6 +2221,34 @@ fn unknown_route_pauses_and_xrun_does_not_change_transport() {
 }
 
 #[test]
+fn default_stream_invalidation_reopens_and_honors_pause_during_the_route_change() {
+    for pause_during_switch in [false, true] {
+        let (mut actor, device, _) = actor();
+        let instance = start(&mut actor, &device);
+        sink(&device).report(OutputEvent::DefaultStreamInvalidated);
+        actor.on_output();
+        assert_eq!(actor.playback.state, PlayState::Playing);
+        assert!(!actor.engine.is_active());
+        if pause_during_switch {
+            assert!(actor.pause());
+        }
+        actor.epoch -= Duration::from_millis(300);
+        actor.poll_output();
+        assert_eq!(device.lock().unwrap().streams.len(), 2);
+        assert_eq!(actor.playback.playing.as_ref().unwrap().instance, instance);
+        assert_eq!(actor.engine.is_paused(), pause_during_switch);
+        assert_eq!(
+            actor.playback.state,
+            if pause_during_switch {
+                PlayState::Paused
+            } else {
+                PlayState::Playing
+            }
+        );
+    }
+}
+
+#[test]
 fn disconnect_survives_timer_close_and_open_boundaries() {
     for boundary in 0..3 {
         let (mut actor, device, _) = actor();
@@ -2367,15 +2476,19 @@ fn frozen_batch_settles_duplicate_failures_once_and_skips_failed_successors() {
     let first = queue_failure_before_delayed_start(&mut actor, &device, &catalog, &resolver);
     let second = actor.playback.pending_next.unwrap();
     sink(&device).report(OutputEvent::DeviceUnplugged);
-    let mut frozen = actor.engine.freeze_output();
+    let mut frozen = actor.engine.freeze_queue();
     let Some(EngineEvent::TrackStarted { signal_path, .. }) = frozen.events.last().cloned() else {
         panic!("freezing must commit A's delayed start");
     };
     let first_failure = EngineEvent::TrackFailed {
+        kind: mpmp_engine::FailureKind::Decode,
+        has_audio: false,
         entry: mpmp_engine::EntryId(first),
         reason: "decode error: A".into(),
     };
     let second_failure = EngineEvent::TrackFailed {
+        kind: mpmp_engine::FailureKind::Decode,
+        has_audio: false,
         entry: mpmp_engine::EntryId(second),
         reason: "decode error: B".into(),
     };
@@ -2404,10 +2517,7 @@ fn frozen_batch_settles_duplicate_failures_once_and_skips_failed_successors() {
     let plays = catalog.plays.lock().unwrap();
     assert_eq!(
         plays.iter().map(|p| (p.track, p.ended)).collect::<Vec<_>>(),
-        vec![
-            (TrackId(1), EndReason::Failed),
-            (TrackId(2), EndReason::Failed)
-        ]
+        vec![(TrackId(1), EndReason::Failed)]
     );
 }
 
@@ -2473,18 +2583,15 @@ fn deferred_undecodable_successor_skips_to_c_without_resuming_after_unplug() {
     let plays = catalog.plays.lock().unwrap();
     assert_eq!(
         plays.iter().map(|p| (p.track, p.ended)).collect::<Vec<_>>(),
-        vec![
-            (TrackId(1), EndReason::Failed),
-            (TrackId(2), EndReason::Failed)
-        ]
+        vec![(TrackId(1), EndReason::Failed)]
     );
-    assert_eq!(plays[1].played_ms, 0);
+    assert!(plays[0].played_ms > 0);
     drop(plays);
     assert!(actor.resume(&Origin::Ui));
     assert_eq!(actor.current_track().unwrap().id, TrackId(3));
     assert!(output.render_f32(512).iter().any(|s| *s != 0.0));
     actor.stop(&Origin::Ui);
-    assert_eq!(catalog.plays.lock().unwrap().len(), 3);
+    assert_eq!(catalog.plays.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -2521,12 +2628,7 @@ fn deferred_file_failures_stop_at_normal_limit_without_output_retries() {
         assert_eq!(device.lock().unwrap().open_attempts, 0);
         assert!(actor.output.output_policy.next_due().is_none());
         let plays = catalog.plays.lock().unwrap();
-        assert_eq!(plays.len(), MAX_CONSECUTIVE_FAILURES);
-        assert!(
-            plays
-                .iter()
-                .all(|p| p.ended == EndReason::Failed && p.played_ms == 0)
-        );
+        assert!(plays.is_empty());
     }
 }
 
@@ -3081,13 +3183,15 @@ fn frozen_batch_recovers_after_final_completed_successor_and_settles_it_once() {
                 let third = actor.playback.queue.entries()[2].id;
                 actor.playback.queue.remove(&[third], None).unwrap();
             }
-            let mut frozen = actor.engine.freeze_output();
+            let mut frozen = actor.engine.freeze_queue();
             let Some(EngineEvent::TrackStarted { signal_path, .. }) = frozen.events.last().cloned()
             else {
                 panic!("freezing must commit A's delayed start");
             };
             frozen.events = vec![
                 EngineEvent::TrackFailed {
+                    kind: mpmp_engine::FailureKind::Decode,
+                    has_audio: false,
                     entry: mpmp_engine::EntryId(first),
                     reason: "decode error: A".into(),
                 },
@@ -3100,7 +3204,7 @@ fn frozen_batch_recovers_after_final_completed_successor_and_settles_it_once() {
                     signal_path: signal_path.clone(),
                 },
                 EngineEvent::EndOfQueue {
-                    entry: mpmp_engine::EntryId(second),
+                    request: actor.engine.drain_epoch(),
                 },
                 // Duplicate terminal/start facts cannot revive B or settle it twice.
                 EngineEvent::TrackStarted {
@@ -3108,7 +3212,7 @@ fn frozen_batch_recovers_after_final_completed_successor_and_settles_it_once() {
                     signal_path,
                 },
                 EngineEvent::EndOfQueue {
-                    entry: mpmp_engine::EntryId(second),
+                    request: actor.engine.drain_epoch(),
                 },
             ];
             actor.playback.state = transport;
@@ -3158,7 +3262,7 @@ fn stop_closes_live_output_even_after_degraded_logical_completion() {
     // The engine tests exercise the clock deadline. Here inject its terminal event
     // to isolate the command behavior after logical completion with a live stream.
     actor.on_engine(EngineEvent::EndOfQueue {
-        entry: mpmp_engine::EntryId(instance),
+        request: actor.engine.drain_epoch(),
     });
     assert_eq!(actor.playback.state, PlayState::Stopped);
     assert!(output.is_open());
@@ -3293,7 +3397,9 @@ fn stopped_navigation_selection_retires_residue_without_explicit_stop() {
         _ => unreachable!(),
     };
     actor.on_engine(delayed);
-    actor.on_engine(EngineEvent::EndOfQueue { entry: retired });
+    actor.on_engine(EngineEvent::EndOfQueue {
+        request: mpmp_engine::RequestId(retired.0),
+    });
     assert_eq!(actor.playback.state, PlayState::Stopped);
     assert_eq!(actor.snapshot().current.unwrap().entry, target);
     assert_eq!(actor.playback.resume_at, Some((target, 0)));
@@ -3334,16 +3440,12 @@ fn stopped_navigation_failed_play_budget_commits_audible_prefetch_once() {
         .unwrap();
     assert_retired_prefetch(&mut actor, &device, &catalog, instance, heard, opens);
     let plays = catalog.plays.lock().unwrap();
-    assert_eq!(plays.len(), 7);
+    assert_eq!(plays.len(), 2);
     assert_eq!(
         (plays[0].track, plays[0].ended),
         (TrackId(1), EndReason::Skipped)
     );
-    for track in tracks {
-        let rows: Vec<_> = plays.iter().filter(|p| p.track == track).collect();
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].ended, rows[0].played_ms), (EndReason::Failed, 0));
-    }
+    assert!(plays.iter().all(|p| !tracks.contains(&p.track)));
 }
 
 #[test]
@@ -3358,6 +3460,8 @@ fn stopped_navigation_failure_without_successor_commits_audible_prefetch_once() 
     actor.playback.queue.clear(None).unwrap();
     // Deliver an older current-instance failure before the queued real B start.
     actor.on_engine(EngineEvent::TrackFailed {
+        kind: mpmp_engine::FailureKind::Decode,
+        has_audio: false,
         entry: mpmp_engine::EntryId(first),
         reason: "injected current decode failure".into(),
     });
@@ -3942,6 +4046,7 @@ fn sdk_mock_structured_signal_corpus_matches_core() {
         let t = &case["track"];
         let source = mpmp_engine::SourceFormat {
             codec: if t["lossless"] == true { "flac" } else { "mp3" },
+            decoder: "symphonia",
             lossless: t["lossless"].as_bool().unwrap(),
             sample_rate: t["sample_rate"].as_u64().unwrap() as u32,
             channels: t["channels"].as_u64().unwrap() as u16,
@@ -3997,8 +4102,8 @@ fn detached_freeze_commits_rendered_gapless_tail_before_retiring_authority() {
     let (mut actor, device, catalog) = actor();
     drive_gapless_boundary(&mut actor, &device, &catalog);
     let successor = actor.playback.pending_next.unwrap();
-    let (frozen, thread) = actor.engine.freeze_output_detached();
-    actor.engine_events = actor.engine.events();
+    let (frozen, thread) = actor.engine.freeze_queue_detached();
+    actor.engine_events = actor.engine.queue_events();
     actor.reduce_frozen_inner(frozen, actor.playback.state, false);
     assert_eq!(actor.playback.playing.as_ref().unwrap().instance, successor);
     let plays = catalog.plays.lock().unwrap();
@@ -4261,10 +4366,11 @@ fn tag_completion_is_authoritative_before_refresh_and_change_events() {
         events.as_slice(),
         [
             Event::TracksChanged { .. },
+            Event::PlaylistsChanged { playlists },
             Event::ActionsChanged,
             Event::JobFinished { .. },
             Event::LibraryChanged
-        ]
+        ] if playlists.is_empty()
     ));
 }
 
@@ -5680,6 +5786,7 @@ fn known_precision_loss_precedes_unverified_transport() {
     actor.audio.muted = false;
     let source = mpmp_engine::SourceFormat {
         codec: "flac",
+        decoder: "symphonia",
         lossless: true,
         sample_rate: 44_100,
         channels: 2,
@@ -5727,4 +5834,32 @@ fn known_precision_loss_precedes_unverified_transport() {
             }
         }
     }
+}
+
+#[test]
+fn backup_holds_internal_scans_until_worker_returns_even_on_error() {
+    let (mut actor, _, _) = actor();
+    let (reply, _result) = crossbeam_channel::unbounded();
+    actor.requests.backup = Some(Answer {
+        request_id: 1,
+        reply,
+        key: None,
+        origin: Origin::Ui,
+        registered: None,
+        joined: vec![],
+        command: Command::InspectBackup {
+            path: "test".into(),
+        },
+    });
+    let (reply, scan) = crossbeam_channel::unbounded();
+    actor.handle(Msg::LoudnessRetryScan(vec![RootId(1)]));
+    actor.handle(Msg::ScanRoots {
+        roots: vec![RootId(1)],
+        reply,
+    });
+    assert_eq!(actor.requests.deferred_scans.len(), 2);
+    assert!(scan.is_empty());
+    actor.backup_ready(Err(ContractError::failed(ErrorCode::Io, "backup_io")));
+    assert!(actor.requests.deferred_scans.is_empty());
+    assert!(scan.try_recv().is_ok());
 }

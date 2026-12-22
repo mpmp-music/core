@@ -82,7 +82,7 @@ fn startup_backfills_pending_person_parser_without_manual_rescan_or_metadata_cha
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO track_artists SELECT id,?1,0,'A/B' FROM tracks",
+        "INSERT INTO track_artists (track_id,artist_key,ordinal,name) SELECT id,?1,0,'A/B' FROM tracks",
         [&pending_key],
     )
     .unwrap();
@@ -282,7 +282,13 @@ fn scan_browse_play_and_history() {
         }) else {
             panic!()
         };
-        assert_eq!(sorted, albums);
+        let mut expected = albums.clone();
+        expected[0].index_key = match sort {
+            AlbumSort::TitleDesc => Some("C".into()),
+            AlbumSort::ArtistDesc => Some("T".into()),
+            _ => None,
+        };
+        assert_eq!(sorted, expected);
     }
     assert_eq!(album.tracks[0].root, root);
     assert_eq!(album.tracks[0].path, "Test Artist/测试专辑/01 a.flac");
@@ -300,6 +306,7 @@ fn scan_browse_play_and_history() {
         let QueryResult::Search { results } = core.query(Query::Search {
             artist_view: None,
             kind: None,
+            fields: None,
             offset: 0,
             text: text.into(),
             limit: 10,
@@ -458,6 +465,92 @@ fn scan_browse_play_and_history() {
 
 /// `AddRoot` emits `LibraryChanged` before its response (the folder list changed), and
 /// again after the scan's `JobFinished`.
+#[test]
+fn search_scope_is_shared_by_queries_playback_and_loudness() {
+    let (_dir, core, _sub, _audio, _) = scanned();
+    let search = |text: &str, fields, kind, limit| {
+        let result = core.query(Query::Search {
+            artist_view: None,
+            text: text.into(),
+            kind,
+            fields,
+            offset: 0,
+            limit,
+        });
+        let QueryResult::Search { results } = result else {
+            panic!("{result:?}");
+        };
+        results
+    };
+    let names = Some(SearchFields::Names);
+    let album = "测试";
+    let default = search(album, None, None, 10);
+    assert_eq!(default, search(album, Some(SearchFields::All), None, 10));
+    assert_eq!((default.tracks_total, default.albums_total), (3, 1));
+    let scoped = search(album, names, None, 10);
+    assert_eq!(scoped.tracks_total, 0);
+    assert!(scoped.tracks.is_empty());
+    assert_eq!(scoped.albums, default.albums);
+    let counts = search(album, names, Some(SearchKind::Albums), 0);
+    assert_eq!((counts.tracks_total, counts.total), (0, 1));
+
+    let context = |text: &str, fields| PlayContext::Search {
+        text: text.into(),
+        fields,
+    };
+    let loudness = |text, fields| {
+        core.query(Query::LoudnessNeeded {
+            list: LoudnessList::Context {
+                context: context(text, fields),
+            },
+        })
+    };
+    assert_eq!(
+        loudness(album, None),
+        QueryResult::LoudnessNeeded { needed: true }
+    );
+    assert_eq!(
+        loudness(album, names),
+        QueryResult::LoudnessNeeded { needed: false }
+    );
+    let text = "test artist";
+    assert_eq!(
+        loudness(text, names),
+        QueryResult::LoudnessNeeded { needed: true }
+    );
+    let songs = search(text, names, Some(SearchKind::Tracks), 10);
+    assert_eq!(songs.tracks.len(), 3);
+    let play = |text, fields| {
+        execute(
+            &core,
+            Command::Play {
+                context: context(text, fields),
+                start: 0,
+                start_track: None,
+            },
+            Origin::Ui,
+        )
+    };
+    assert_eq!(error(play(album, names)).code, ErrorCode::EmptyContext);
+    let result = play(text, names);
+    let CommandResult::Ok(receipt) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(receipt.created_entries.len(), songs.tracks.len());
+    let QueryResult::QueuePage { entries, .. } = core.query(Query::QueuePage {
+        offset: 0,
+        limit: 10,
+    }) else {
+        panic!()
+    };
+    assert!(
+        entries
+            .iter()
+            .map(|entry| entry.track.id)
+            .eq(songs.tracks.iter().map(|track| track.id))
+    );
+}
+
 #[test]
 fn adding_a_folder_announces_it_at_once_and_after_its_scan() {
     let (dir, core, sub, _audio, _ids) = scanned();
@@ -672,6 +765,7 @@ fn person_view_contract_keeps_album_group_defaults_and_track_search() {
     };
     assert_eq!(total, 1);
     let QueryResult::Search { results: person } = lib.query(&Query::Search {
+        fields: None,
         artist_view: Some(ArtistView::Person),
         text: "bjorven".into(),
         kind: None,
@@ -681,6 +775,7 @@ fn person_view_contract_keeps_album_group_defaults_and_track_search() {
         panic!()
     };
     let QueryResult::Search { results: old } = lib.query(&Query::Search {
+        fields: None,
         artist_view: None,
         text: "bjorven".into(),
         kind: None,
@@ -693,4 +788,147 @@ fn person_view_contract_keeps_album_group_defaults_and_track_search() {
     assert_eq!(old.artists_total, 0);
     assert_eq!(person.tracks, old.tracks);
     assert_eq!(person.albums, old.albums);
+}
+
+#[test]
+fn album_work_grouping_command_checks_permissions_and_undoes_database_only_changes() {
+    use serde_json::json;
+    let (_dir, core, _sub, _audio, _) = scanned();
+    let QueryResult::Albums { albums, .. } = core.query(Query::Albums {
+        sort: AlbumSort::Title,
+        offset: 0,
+        limit: 10,
+    }) else {
+        panic!("album query failed");
+    };
+    let key = albums[0].key.clone();
+    let command = |mode| Command::SetAlbumWorkGrouping {
+        album: key.clone(),
+        mode,
+    };
+    let run = |cmd, origin| support::run(&core, cmd, origin);
+    assert_eq!(
+        support::err(run(command(WorkGrouping::On), Origin::MediaControls)).code,
+        ErrorCode::OriginNotAllowed
+    );
+    let agent = Origin::agent("test:album-grouping");
+    support::ok(run(
+        Command::GrantPermission {
+            agent: "test:album-grouping".into(),
+            session: None,
+            operation: Operation::Class {
+                class: OperationClass::LibraryEdit,
+            },
+            scope: Scope::All,
+            until: Expiry::Session,
+            effect: Effect::Forbid,
+        },
+        Origin::Ui,
+    ));
+    assert_eq!(
+        support::err(run(command(WorkGrouping::On), agent.clone())).code,
+        ErrorCode::PermissionDenied
+    );
+    let response: Response = serde_json::from_str(&core.execute_json(&json!({
+        "request_id": 41, "command": {
+            "type": "library.set_album_work_grouping", "album": &key, "mode": "on", "extra": true,
+        }
+    }).to_string(), Origin::Ui)).unwrap();
+    let error = support::err(response.result);
+    assert_eq!(error.code, ErrorCode::UnknownField);
+    assert_eq!(error.details.field.as_deref(), Some("command.extra"));
+
+    let query: QueryResult =
+        serde_json::from_str(&core.query_json(
+            r#"{"type":"library.sections","list":"albums","sort":"title","extra":false}"#,
+        ))
+        .unwrap();
+    match query {
+        QueryResult::Err { error } => assert_eq!(error.code, ErrorCode::UnknownField),
+        other => panic!("{other:?}"),
+    }
+    let sections = core.query(Query::Sections {
+        list: SectionList::Albums,
+        sort: AlbumSort::Title,
+        filter: None,
+        artist_view: None,
+    });
+    let QueryResult::Sections { sections } = sections else {
+        panic!("{sections:?}")
+    };
+    assert_eq!(
+        sections,
+        vec![Section {
+            key: albums[0].index_key.clone().unwrap(),
+            offset: 0
+        }]
+    );
+
+    let summary = || {
+        let QueryResult::Album { album } = core.query(Query::Album {
+            key: key.clone(),
+            offset: Some(0),
+            limit: Some(0),
+        }) else {
+            panic!("failed to read requested album")
+        };
+        album.summary
+    };
+    let edit = support::ok(run(command(WorkGrouping::On), Origin::Ui));
+    let first = edit.action.unwrap();
+    assert_eq!(summary().work_grouping, WorkGrouping::On);
+    assert!(!summary().works);
+    let duplicate = support::ok(run(command(WorkGrouping::On), Origin::Ui));
+    assert!(!duplicate.changed);
+    assert!(duplicate.action.is_none());
+    let second = support::ok(run(command(WorkGrouping::Off), Origin::Ui))
+        .action
+        .unwrap();
+    let undo = |action, origin| run(Command::UndoAction { action }, origin);
+    assert_eq!(
+        support::err(undo(second, agent)).code,
+        ErrorCode::PermissionDenied
+    );
+    let conflict = support::err(undo(first, Origin::Ui));
+    assert_eq!(conflict.code, ErrorCode::ActionConflict);
+    assert!(
+        conflict
+            .details
+            .changed
+            .contains(&ObjectRef::Album { key: key.clone() })
+    );
+    let redo = support::ok(undo(second, Origin::Ui)).action.unwrap();
+    assert_eq!(summary().work_grouping, WorkGrouping::On);
+    support::ok(undo(redo, Origin::Ui));
+    assert_eq!(summary().work_grouping, WorkGrouping::Off);
+}
+
+#[test]
+fn artist_cover_enforces_utf8_byte_limit_and_rejects_unknown_views() {
+    let dir = mpmp_test_support::TempDir::new().unwrap();
+    let lib = mpmp_library::Library::open(&dir.path().join("library.db")).unwrap();
+    let query = |view, name| {
+        lib.query(&Query::ArtistCover {
+            view,
+            name,
+            exclude: vec![],
+        })
+    };
+    let name = "周".repeat(MAX_ARTIST_NAME_BYTES / 3) + &"a".repeat(MAX_ARTIST_NAME_BYTES % 3);
+    assert_eq!(
+        query(None, name.clone()),
+        QueryResult::ArtistCover {
+            album: None,
+            track: None
+        }
+    );
+    let QueryResult::Err { error } = query(None, name + "a") else {
+        panic!()
+    };
+    assert_eq!(error.code, ErrorCode::OutOfRange);
+    assert_eq!(error.details.field.as_deref(), Some("name"));
+    let QueryResult::Err { error } = query(Some(ArtistView::Unknown), String::new()) else {
+        panic!()
+    };
+    assert_eq!(error.code, ErrorCode::UnknownVariant);
 }

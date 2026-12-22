@@ -106,7 +106,7 @@ fn a_missing_file_is_skipped() {
     let created = h.ok(play(tracks(&[1, 9, 3]))).created_entries;
     h.until(is_stopped);
     // Found while the first track plays (as the next one is prepared): reported once,
-    // as upcoming, and recorded as a failed play.
+    // as upcoming, without a play record.
     let failures: Vec<_> = h
         .seen
         .iter()
@@ -123,12 +123,7 @@ fn a_missing_file_is_skipped() {
     assert_eq!(failures, [(created[1], true, ErrorCode::FileMissing)]);
     assert_eq!(h.started(), [created[0], created[2]]);
     let plays = h.catalog.plays.lock().unwrap().clone();
-    assert!(
-        plays
-            .iter()
-            .any(|p| p.track == TrackId(9) && p.ended == EndReason::Failed),
-        "{plays:?}"
-    );
+    assert!(plays.iter().all(|p| p.track != TrackId(9)), "{plays:?}");
 }
 
 #[test]
@@ -377,6 +372,92 @@ fn receipts_and_no_op_edits() {
     assert!(!h.ok(clear()).changed);
     // Setting shuffle to what it is changes nothing.
     assert!(!h.ok(Command::SetShuffle { shuffle: false }).changed);
+}
+
+#[test]
+fn move_after_current_is_one_guarded_undoable_queue_edit() {
+    let mut h = Harness::new(None);
+    let played = h.ok(play_at(tracks(&[1, 2, 3, 1, 2]), 2));
+    h.ok(Command::Pause);
+    let ids = played.created_entries;
+    let revision = played.queue_revision;
+    let move_after = |entries, expected_revision, expected_current| Command::MoveAfterCurrent {
+        entries,
+        expected_revision,
+        expected_current,
+    };
+    let read_order = |h: &Harness| {
+        h.queue_page()
+            .2
+            .into_iter()
+            .map(|e| e.entry)
+            .collect::<Vec<_>>()
+    };
+    h.drain();
+
+    assert_eq!(
+        h.err(move_after(
+            vec![ids[0]],
+            QueueRevision(revision.0 - 1),
+            ids[2]
+        ))
+        .code,
+        ErrorCode::QueueConflict
+    );
+    assert_eq!(
+        h.err(move_after(vec![ids[0]], revision, ids[1])).code,
+        ErrorCode::EntryNotCurrent
+    );
+    let missing = h.err(move_after(
+        vec![ids[0], EntryId(1), EntryId(2), EntryId(1)],
+        revision,
+        ids[2],
+    ));
+    assert_eq!(missing.code, ErrorCode::EntryNotFound);
+    assert_eq!(
+        missing.details.missing,
+        [
+            ObjectRef::Entry { id: EntryId(1) },
+            ObjectRef::Entry { id: EntryId(2) }
+        ]
+    );
+    assert_eq!(h.snapshot().queue.revision, revision);
+    assert_eq!(read_order(&h), ids);
+
+    let moved = h.ok(move_after(
+        vec![ids[4], ids[2], ids[0], ids[4]],
+        revision,
+        ids[2],
+    ));
+    assert!(moved.changed);
+    assert_eq!(moved.queue_revision.0, revision.0 + 1);
+    assert_eq!(read_order(&h), [ids[1], ids[2], ids[0], ids[4], ids[3]]);
+    assert_eq!(h.snapshot().queue.next_entry, Some(ids[0]));
+    let no_change = h.ok(move_after(
+        vec![ids[4], ids[0]],
+        moved.queue_revision,
+        ids[2],
+    ));
+    assert!(!no_change.changed);
+    assert_eq!(no_change.queue_revision, moved.queue_revision);
+    assert_eq!(
+        h.drain()
+            .iter()
+            .filter(|e| matches!(e.event, Event::QueueChanged { .. }))
+            .count(),
+        1
+    );
+    h.ok(Command::Undo {
+        revision: moved.queue_revision,
+    });
+    assert_eq!(read_order(&h), ids);
+
+    let cleared = h.ok(clear());
+    assert_eq!(
+        h.err(move_after(vec![ids[0]], cleared.queue_revision, ids[2]))
+            .code,
+        ErrorCode::NothingPlaying
+    );
 }
 
 #[test]
@@ -631,6 +712,7 @@ fn json_adapters_answer_every_request_with_the_contract() {
     assert_eq!(
         snapshot["snapshot"]["features"],
         serde_json::json!([
+            "artist_cover_fallback",
             "multi_artist",
             "cover_edit",
             "playback_limits",
@@ -642,11 +724,16 @@ fn json_adapters_answer_every_request_with_the_contract() {
             "cue",
             "edit_tags",
             "automatic_loudness",
+            "loudness_policy",
+            "loudness_queue",
+            "loudness_partial",
+            "loudness_needed",
             "paused_navigation",
             "track_rows",
             "album_paging",
             "search_paging",
             "enqueue_expected_current",
+            "move_after_current",
             "playlist_playback_guards",
             "release_root",
             "queue_candidates",
@@ -811,4 +898,17 @@ fn missing_tracks_point_at_their_index() {
             ObjectRef::Track { id: TrackId(405) }
         ]
     );
+}
+
+#[test]
+fn unheard_failures_do_not_publish_history() {
+    let mut h = Harness::new(None);
+    h.ok(play(tracks(&[9, 9])));
+    h.until(is_stopped);
+    assert!(
+        !h.seen
+            .iter()
+            .any(|e| matches!(e.event, Event::HistoryChanged))
+    );
+    assert!(h.catalog.plays.lock().unwrap().is_empty());
 }

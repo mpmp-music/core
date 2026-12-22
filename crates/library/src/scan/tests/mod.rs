@@ -20,3 +20,6 @@ fn relative_paths_use_slashes() {
 }
 
 mod regressions;
+mod timing;
+
+mod parallel;

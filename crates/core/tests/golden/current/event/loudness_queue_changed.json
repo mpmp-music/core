@@ -1,0 +1,17 @@
+{
+  "seq": 5030,
+  "origin": null,
+  "event": {
+    "type": "loudness_queue_changed",
+    "manual": {
+      "state": "running",
+      "reason": null,
+      "deferred": 0,
+      "remaining": 3,
+      "done": 2,
+      "total": 5,
+      "current_track": 42,
+      "fraction": 0.5
+    }
+  }
+}

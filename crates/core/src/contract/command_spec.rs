@@ -117,6 +117,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     spec("enqueue", Risk::Write, Playback),
     spec("remove", Risk::Write, Playback),
     spec("move", Risk::Write, Playback),
+    spec("move_after_current", Risk::Write, Playback),
     spec("clear", Risk::Write, Playback),
     spec("set_shuffle", Risk::Control, Playback),
     spec("set_repeat", Risk::Control, Playback),
@@ -131,13 +132,31 @@ pub const COMMANDS: &[CommandSpec] = &[
     path("resume_root", Risk::Write, LocalPath),
     spec("rescan", Risk::Write, LibraryEdit),
     spec("set_rating", Risk::Write, LibraryEdit),
+    spec("library.set_album_work_grouping", Risk::Write, LibraryEdit),
     spec("set_loved", Risk::Write, LibraryEdit),
+    ui("set_metadata_network"),
+    ui("set_metadata_provider"),
+    ui("set_theaudiodb_key"),
+    ui("clear_theaudiodb_key"),
+    ui("dismiss_artist_source_notice"),
+    spec("set_metadata_network_state", Risk::Write, Playback),
+    ui("set_lyrics_offset"),
+    ui("lookup_metadata"),
+    ui("set_metadata_choice"),
+    ui("cancel_metadata"),
+    ui("clear_metadata_cache"),
     ui("confirm"),
     ui("reject"),
     spec("set_volume", Risk::Control, Playback),
     spec("set_muted", Risk::Control, Playback),
     spec("set_volume_mode", Risk::Write, Playback),
     spec("set_replay_gain", Risk::Write, Playback),
+    spec("set_loudness_policy", Risk::Write, Playback),
+    spec("set_device_conditions", Risk::Write, Playback),
+    spec("enqueue_loudness", Risk::Write, LibraryEdit),
+    spec("pause_loudness", Risk::Write, LibraryEdit),
+    spec("resume_loudness", Risk::Write, LibraryEdit),
+    spec("clear_loudness_queue", Risk::Write, LibraryEdit),
     spec("create_playlist", Risk::Write, LibraryEdit),
     spec("rename_playlist", Risk::Write, LibraryEdit),
     spec("delete_playlist", Risk::Write, LibraryEdit),
@@ -150,6 +169,19 @@ pub const COMMANDS: &[CommandSpec] = &[
     spec("undo_playlist", Risk::Write, LibraryEdit),
     path("import_m3u", Risk::Write, LocalPath),
     path("export_m3u", Risk::Destructive, FileWrite),
+    CommandSpec {
+        ui_only: true,
+        ..path("export_backup", Risk::Destructive, FileWrite)
+    },
+    CommandSpec {
+        ui_only: true,
+        ..path("inspect_backup", Risk::Write, LocalPath)
+    },
+    CommandSpec {
+        ui_only: true,
+        ..path("restore_backup", Risk::Destructive, LibraryEdit)
+    },
+    ui("acknowledge_restore"),
     spec("edit_tags", Risk::FileWrite, FileWrite),
     spec("edit_cover", Risk::FileWrite, FileWrite),
     CommandSpec {
@@ -178,6 +210,13 @@ impl CommandSpec {
     /// So agents and remotes change ratings, loved flags and playlists without asking:
     /// those changes are recorded and can be undone (`UndoAction`, also allowed to them).
     pub fn policy(&self, origin: &Origin) -> Policy {
+        if matches!(
+            self.name,
+            "set_device_conditions" | "set_metadata_network_state"
+        ) && !matches!(origin, Origin::Ui | Origin::System)
+        {
+            return Policy::Forbidden(ErrorCode::OriginNotAllowed);
+        }
         if self.ui_only {
             return match origin {
                 Origin::Ui if self.name == "resolve_cover_recovery" => Policy::Confirm,
@@ -221,6 +260,7 @@ impl Command {
             Command::Enqueue { .. } => "enqueue",
             Command::Remove { .. } => "remove",
             Command::Move { .. } => "move",
+            Command::MoveAfterCurrent { .. } => "move_after_current",
             Command::Clear { .. } => "clear",
             Command::SetShuffle { .. } => "set_shuffle",
             Command::SetRepeat { .. } => "set_repeat",
@@ -235,13 +275,31 @@ impl Command {
             Command::ResumeRoot { .. } => "resume_root",
             Command::Rescan => "rescan",
             Command::SetRating { .. } => "set_rating",
+            Command::SetAlbumWorkGrouping { .. } => "library.set_album_work_grouping",
             Command::SetLoved { .. } => "set_loved",
+            Command::SetMetadataNetwork { .. } => "set_metadata_network",
+            Command::SetMetadataProvider { .. } => "set_metadata_provider",
+            Command::SetTheaudiodbKey { .. } => "set_theaudiodb_key",
+            Command::ClearTheaudiodbKey => "clear_theaudiodb_key",
+            Command::DismissArtistSourceNotice => "dismiss_artist_source_notice",
+            Command::SetMetadataNetworkState { .. } => "set_metadata_network_state",
+            Command::SetLyricsOffset { .. } => "set_lyrics_offset",
+            Command::LookupMetadata { .. } => "lookup_metadata",
+            Command::SetMetadataChoice { .. } => "set_metadata_choice",
+            Command::CancelMetadata { .. } => "cancel_metadata",
+            Command::ClearMetadataCache => "clear_metadata_cache",
             Command::Confirm { .. } => "confirm",
             Command::Reject { .. } => "reject",
             Command::SetVolume { .. } => "set_volume",
             Command::SetMuted { .. } => "set_muted",
             Command::SetVolumeMode { .. } => "set_volume_mode",
             Command::SetReplayGain { .. } => "set_replay_gain",
+            Command::SetLoudnessPolicy { .. } => "set_loudness_policy",
+            Command::SetDeviceConditions { .. } => "set_device_conditions",
+            Command::EnqueueLoudness { .. } => "enqueue_loudness",
+            Command::PauseLoudness => "pause_loudness",
+            Command::ResumeLoudness => "resume_loudness",
+            Command::ClearLoudnessQueue => "clear_loudness_queue",
             Command::CreatePlaylist { .. } => "create_playlist",
             Command::RenamePlaylist { .. } => "rename_playlist",
             Command::DeletePlaylist { .. } => "delete_playlist",
@@ -254,6 +312,10 @@ impl Command {
             Command::UndoPlaylist { .. } => "undo_playlist",
             Command::ImportM3u { .. } => "import_m3u",
             Command::ExportM3u { .. } => "export_m3u",
+            Command::AcknowledgeRestore { .. } => "acknowledge_restore",
+            Command::ExportBackup { .. } => "export_backup",
+            Command::InspectBackup { .. } => "inspect_backup",
+            Command::RestoreBackup { .. } => "restore_backup",
             Command::UndoAction { .. } => "undo_action",
             Command::RegisterAgent { .. } => "register_agent",
             Command::RenewAgentToken { .. } => "renew_agent_token",

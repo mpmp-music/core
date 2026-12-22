@@ -107,6 +107,25 @@
       "origin": {
         "type": "ui"
       },
+      "kind": "set_album_work_grouping",
+      "summary": "an operation",
+      "target_count": 1,
+      "undone_by": null,
+      "undo_of": null,
+      "undoable": true,
+      "grant": null,
+      "details": {
+        "type": "set_album_work_grouping",
+        "album": "miren dalen\u001fkites of brass",
+        "mode": "on"
+      }
+    },
+    {
+      "id": 6006,
+      "recorded_at_ms": 1792540740000,
+      "origin": {
+        "type": "ui"
+      },
       "kind": "playlist_create",
       "summary": "an operation",
       "target_count": 1,
@@ -121,7 +140,7 @@
       }
     },
     {
-      "id": 6006,
+      "id": 6007,
       "recorded_at_ms": 1792540740000,
       "origin": {
         "type": "ui"
@@ -140,6 +159,6 @@
     }
   ],
   "offset": 0,
-  "total": 7,
+  "total": 8,
   "next_offset": null
 }

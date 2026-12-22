@@ -172,11 +172,12 @@ fn second_request_reads_the_cache_and_marks_it_used() {
     let original = art(encode(noise(600, 600, 5), ImageFormat::Jpeg));
     let first = cache.thumbnail(original.clone(), 128);
     let name = files(&cache).remove(0);
-    // Replace the file: a hit returns what is on disk, so nothing was encoded again.
-    fs::write(cache.dir.join(&name), b"cached").unwrap();
+    // Replace the file with a different valid thumbnail to prove it is reused.
+    let cached = encode(noise(128, 128, 99), ImageFormat::Jpeg);
+    fs::write(cache.dir.join(&name), &cached).unwrap();
     age(&cache, &name, 1000);
     let second = cache.thumbnail(original.clone(), 128);
-    assert_eq!(second.data, b"cached");
+    assert_eq!(second.data, cached);
     assert_eq!(second.mime, "image/jpeg");
     assert_ne!(first.data, second.data);
     //... and the file counts as used now.
@@ -216,6 +217,146 @@ fn tracks_sharing_one_image_share_the_thumbnail() {
     assert_eq!(f.lib.cover_thumbnail(a, 5000).unwrap().unwrap().data, cover);
     // An unknown track has no cover.
     assert_eq!(f.lib.cover_thumbnail(TrackId(i64::MAX), 100).unwrap(), None);
+}
+
+#[test]
+fn schema_one_tag_refresh_preserves_grid_thumbnails_for_both_cover_sources() {
+    use crate::{AlbumKey, AlbumSort, Library, Page, ScanStart};
+    use lofty::config::WriteOptions;
+    use lofty::id3::v2::Id3v2Tag;
+    use lofty::picture::Picture;
+    use lofty::tag::TagExt;
+    use rusqlite::{Connection, params};
+
+    let dir = TempDir::new().unwrap();
+    let music = dir.path().join("music");
+    let db = dir.path().join("library.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(&crate::db::schema::v1()).unwrap();
+    conn.pragma_update(None, "application_id", crate::db::schema::APPLICATION_ID)
+        .unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    conn.execute(
+        "INSERT INTO roots(id,path,added_at) VALUES(1,?1,1)",
+        [music.to_str().unwrap()],
+    )
+    .unwrap();
+
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/fixtures/sine44_a.mp3");
+    let cache = ThumbnailCache::new(dir.path().join("covers"));
+    let mut before = Vec::new();
+    for (id, name, embedded) in [
+        (TrackId(1), "embedded", true),
+        (TrackId(2), "folder", false),
+    ] {
+        let relative = format!("{name}/song.mp3");
+        let path = music.join(&relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(&fixture, &path).unwrap();
+        let cover = encode(noise(320, 320, id.0 as u64), ImageFormat::Jpeg);
+        if embedded {
+            let mut tag = Id3v2Tag::new();
+            tag.insert_picture(Picture::from_reader(&mut Cursor::new(cover)).unwrap());
+            tag.save_to_path(&path, WriteOptions::default()).unwrap();
+        } else {
+            fs::write(music.join(name).join("cover.jpg"), cover).unwrap();
+        }
+        let (size, modified) = local_stamp(&path).unwrap();
+        let mtime = modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let key = AlbumKey::new("", name);
+        conn.execute(
+            "INSERT INTO tracks(id,root_id,rel_path,rel_path_norm,size,mtime_ms,album,album_norm,album_key,
+                has_embedded_art,has_folder_art,cover_revision,artists_parser_version,artists_source,added_at,updated_at)
+             VALUES(?1,1,?2,?2,?3,?4,?5,?5,?6,?7,?8,'old-cover',?9,'none',1,1)",
+            params![id.0, relative, size as i64, mtime, name, key.as_str(), embedded, !embedded,
+                crate::person::PARSER_VERSION],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO albums(album_key,title,track_count,disc_count,duration_ms,art_track,added_at,title_norm,artist_norm)
+             VALUES(?1,?2,1,1,0,?3,1,?2,'')",
+            params![key.as_str(), name, id.0],
+        )
+        .unwrap();
+        let location = crate::db::reads::cover_location(&conn, id)
+            .unwrap()
+            .unwrap();
+        let thumb = cache
+            .read(&mpmp_fs_desktop::DesktopStorage, id, &location, &path, 256)
+            .unwrap()
+            .unwrap();
+        let reference = cache.sources.reference(id).unwrap();
+        assert_eq!(size_of(&thumb), (256, 256));
+        assert_eq!(reference.folder.is_some(), !embedded);
+        before.push((id, embedded, thumb, reference.track));
+    }
+    drop(conn);
+
+    let library = Library::open(&db).unwrap();
+    let check_grid = || {
+        let grid = library.albums(AlbumSort::Title, Page::new(0, 10)).unwrap();
+        assert_eq!(grid.total, 2);
+        for (album, (id, embedded, thumb, _)) in grid.items.iter().zip(&before) {
+            assert_eq!(album.art_track, Some(*id));
+            let detail = library.album(&album.key).unwrap().unwrap();
+            assert_eq!(detail.summary.art_track, Some(*id));
+            assert_eq!(detail.tracks[0].has_embedded_art, *embedded);
+            assert_eq!(detail.tracks[0].has_folder_art, !embedded);
+            assert_eq!(
+                detail.tracks[0].cover_revision.as_deref(),
+                Some("old-cover")
+            );
+            assert_eq!(
+                library.cover_thumbnail(*id, 256).unwrap().as_ref(),
+                Some(thumb)
+            );
+        }
+    };
+    check_grid();
+
+    let ScanStart::Started(scan) = library.scan(|_| {}).unwrap() else {
+        panic!("expected a migration scan");
+    };
+    let report = scan.wait().unwrap();
+    assert_eq!((report.scanned, report.updated, report.errors), (2, 0, 0));
+    check_grid();
+    for (id, _, _, old_stamp) in before {
+        assert_ne!(cache.sources.reference(id).unwrap().track, old_stamp);
+    }
+}
+
+#[test]
+fn local_folder_thumbnail_tracks_live_file_changes_and_priority() {
+    let f = fixture();
+    let music = f._dir.path().join("music");
+    let audio =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/fixtures/sine44_full.flac");
+    fs::copy(audio, music.join("song.flac")).unwrap();
+    let folder = music.join("folder.png");
+    let cover = music.join("cover.png");
+    fs::write(&folder, encode(noise(300, 240, 7), ImageFormat::Png)).unwrap();
+    let crate::ScanStart::Started(scan) = f.lib.scan(|_| {}).unwrap() else {
+        panic!("expected a scan");
+    };
+    assert_eq!(scan.wait().unwrap().errors, 0);
+    let id = f.lib.track_ids(&Default::default(), 10).unwrap()[0];
+    let first = f.lib.cover_thumbnail(id, 128).unwrap().unwrap();
+    assert!(f.lib.inner().thumbnails.sources.reference(id).is_some());
+    assert_eq!(f.lib.cover_thumbnail(id, 128).unwrap(), Some(first.clone()));
+
+    fs::write(&folder, encode(noise(320, 240, 8), ImageFormat::Png)).unwrap();
+    let changed = f.lib.cover_thumbnail(id, 128).unwrap().unwrap();
+    assert_ne!(changed, first);
+    fs::write(&cover, encode(noise(350, 240, 9), ImageFormat::Png)).unwrap();
+    assert_ne!(
+        f.lib.cover_thumbnail(id, 128).unwrap(),
+        Some(changed.clone())
+    );
+    fs::remove_file(cover).unwrap();
+    assert_eq!(f.lib.cover_thumbnail(id, 128).unwrap(), Some(changed));
 }
 
 #[test]
@@ -261,6 +402,28 @@ fn a_file_over_the_cap_alone_stays_and_the_rest_goes() {
     cache.thumbnail(one, 128);
     cache.thumbnail(two.clone(), 128);
     assert_eq!(files(&cache), [format!("{}-128.jpg", cache_key(&two.data))]);
+}
+
+#[test]
+fn source_links_share_the_cap_and_leave_the_newest_image_when_space_is_tight() {
+    let (_dir, cache) = cache();
+    let original = art(encode(noise(360, 260, 50), ImageFormat::Png));
+    let (image, key) = cache.make_thumbnail(original, 128);
+    let reference = Reference {
+        track: "track-version".to_owned(),
+        folder: None,
+        image_key: key.unwrap(),
+    };
+    let id = TrackId(1);
+    cache.set_cap(image.data.len() as u64 + 4096);
+    cache.store_reference(id, 128, &reference, &image).unwrap();
+    assert!(cache.sources.reference(id).is_some());
+
+    cache.set_cap(1);
+    let next = art(encode(noise(360, 260, 51), ImageFormat::Png));
+    let (next, key) = cache.make_thumbnail(next, 128);
+    assert!(cache.sources.reference(id).is_none());
+    assert_eq!(cache.lookup(&key.unwrap(), 128), Some(next));
 }
 
 #[test]
@@ -344,6 +507,47 @@ fn what_cannot_be_decoded_is_served_as_it_is() {
     // The limit is on the size, not on being wide: 16384 pixels are fine.
     let widest = art(encode(RgbImage::new(16384, 1), ImageFormat::Png));
     assert_eq!(size_of(&cache.thumbnail(widest, 128)), (128, 1));
+}
+
+#[test]
+fn a_truncated_grid_cache_entry_is_rebuilt_from_the_cover() {
+    let f = fixture();
+    let music = f._dir.path().join("music");
+    let audio =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/tests/fixtures/sine44_full.flac");
+    fs::copy(audio, music.join("song.flac")).unwrap();
+    fs::write(
+        music.join("cover.jpg"),
+        encode(noise(400, 400, 11), ImageFormat::Jpeg),
+    )
+    .unwrap();
+    let crate::ScanStart::Started(scan) = f.lib.scan(|_| {}).unwrap() else {
+        panic!("expected a scan");
+    };
+    assert_eq!(scan.wait().unwrap().errors, 0);
+    let album = &f
+        .lib
+        .albums(crate::AlbumSort::Title, crate::Page::new(0, 1))
+        .unwrap()
+        .items[0];
+    let track = album.art_track.unwrap();
+    let read = |edge| f.lib.cover_thumbnail(track, edge).unwrap().unwrap();
+    let grid = read(256);
+    let mini = read(128);
+    let detail = read(768);
+    let cache = &f.lib.inner().thumbnails;
+    let reference = cache.sources.reference(track).unwrap();
+    let path = cache.entry_path(&reference.image_key, 256, false);
+    for incomplete in [&[][..], &grid.data[..grid.data.len() / 2]] {
+        fs::write(&path, incomplete).unwrap();
+        assert_eq!(read(128), mini);
+        assert_eq!(read(768), detail);
+        assert!(
+            read(256) == grid,
+            "the incomplete grid thumbnail was reused"
+        );
+        assert!(fs::read(&path).unwrap() == grid.data);
+    }
 }
 
 #[test]

@@ -1,4 +1,6 @@
+use super::diagnostics::{CallbackCounts, CallbackDiagnostics};
 use super::*;
+use crate::loudness_tap::Tap;
 
 #[derive(Default)]
 pub(super) struct SessionNotifications {
@@ -16,6 +18,7 @@ pub(super) struct Session {
     pub(super) timeline: Arc<Mutex<Timeline>>,
     pub(super) thread: Option<JoinHandle<()>>,
     pub(super) stream: Option<Box<dyn OutputStream>>,
+    pub(super) transport: Option<transport::NativeTransport>,
 }
 
 impl Drop for Session {
@@ -30,16 +33,23 @@ impl Drop for Session {
 
 pub(super) enum Command {
     Play {
+        request: RequestId,
         track: TrackRef,
         decoder: Box<Decoder>,
         frame: u64,
     },
-    SetNext(Option<TrackRef>),
+    SetNext(RequestId, Option<EntryId>, Option<TrackRef>),
+    #[cfg(feature = "test-support")]
+    Settle(Sender<()>),
+    #[cfg(feature = "test-support")]
+    FailSpawn,
     TruncateAfter {
+        request: RequestId,
         track: TrackRef,
         reply: Sender<Result<bool, String>>,
     },
     Seek {
+        request: RequestId,
         entry: EntryId,
         frame: u64,
         token: u64,
@@ -48,6 +58,8 @@ pub(super) enum Command {
         entry: EntryId,
         gain: f32,
     },
+    CheckpointLoudness,
+    StopLoudness,
 }
 
 pub(super) struct Opened {
@@ -80,6 +92,14 @@ pub(super) struct Active {
     next_frame: i64,
     track_start: bool,
     began: bool,
+    tap: Option<Tap>,
+}
+
+pub(super) struct Successor {
+    track: TrackRef,
+    generation: Generation,
+    /// Only a cleanly completed track can go back in line on a backward seek.
+    replayable: bool,
 }
 
 pub(super) struct Worker {
@@ -94,19 +114,18 @@ pub(super) struct Worker {
     pub(super) samples: Producer<f32>,
     pub(super) segments: Producer<Segment>,
     pub(super) timeline: Arc<Mutex<Timeline>>,
-    pub(super) events: Sender<EngineEvent>,
+    pub(super) events: EventSink,
     pub(super) pipeline: Pipeline,
     pub(super) output: StreamFormat,
     pub(super) share_mode: ShareMode,
     pub(super) current: Option<Active>,
     pub(super) next: Next,
-    /// The track before `current`, while it may still be the one heard (a seek target).
-    pub(super) previous: Option<TrackRef>,
-    /// `(entry, generation)` of `current` while it began gaplessly and may not be heard
-    /// yet, so a new `set_next` replaces it with a partial flush.
-    pub(super) replaceable: Option<(EntryId, Generation)>,
+    /// Reopenable even when decoding has already moved to the next track.
+    pub(super) seek_target: Option<TrackRef>,
+    /// A single rewind checkpoint lives until the renderer commits or cancels it.
+    /// Decoding and draining may both finish while it is still live.
+    pub(super) successor: Option<Successor>,
     pub(super) generation: Generation,
-    pub(super) open_token: u64,
     pub(super) notifications: Arc<Mutex<SessionNotifications>>,
     /// Current linear gain of each entry that may still have output to write; stamped on
     /// each segment as it is written, so `set_gain` reaches everything not yet in the
@@ -120,15 +139,17 @@ pub(super) struct Worker {
     pub(super) decoded: Vec<f32>,
     pub(super) poll: Duration,
     pub(super) diag: Diagnostics,
+    #[cfg(feature = "test-support")]
+    pub(super) barrier: Option<Sender<()>>,
+    #[cfg(feature = "test-support")]
+    pub(super) fail_spawn: bool,
 }
 
-/// Debug-level timing around flushes and underruns (`RUST_LOG=mpmp_engine=debug`), for
-/// diagnosing dropouts on real devices.
+/// Decode-thread diagnostics for flushes and playback dropouts.
 pub(super) struct Diagnostics {
     flushed_at: Option<Instant>,
     first_write_logged: bool,
-    last_write: Instant,
-    underruns: u64,
+    callbacks: CallbackDiagnostics,
 }
 
 impl Diagnostics {
@@ -136,8 +157,7 @@ impl Diagnostics {
         Self {
             flushed_at: None,
             first_write_logged: true,
-            last_write: Instant::now(),
-            underruns: 0,
+            callbacks: CallbackDiagnostics::default(),
         }
     }
 }
@@ -154,13 +174,29 @@ impl Worker {
                 self.handle_opened(opened);
                 progressed = true;
             }
-            self.observe();
+            let index = self.observe_at(None);
+            self.log_callback_timing(index, false);
+            self.drain_if_idle();
             progressed |= self.write_output();
             if !self.pipeline.has_output() {
                 progressed |= self.produce();
             }
-            self.log_underruns();
             if !progressed {
+                #[cfg(feature = "test-support")]
+                if !matches!(self.next, Next::Opening { .. })
+                    && let Some(reply) = self.barrier.take()
+                {
+                    if !self.shared.paused.load(Ordering::Acquire)
+                        && self.shared.test_now_ns.load(Ordering::Acquire) == u64::MAX
+                    {
+                        // Drive the same monotonic cursor used by position() and
+                        // pause() before pruning the previous callback's reports.
+                        let end =
+                            lock(&self.timeline).audible_index(self.shared.clock.read(), u64::MAX);
+                        self.observe_at(Some(end));
+                    }
+                    let _ = reply.send(());
+                }
                 let waiting = Instant::now();
                 select! {
                     recv(self.commands) -> command => {
@@ -181,9 +217,7 @@ impl Worker {
                 }
             }
         }
-        if self.stop.load(Ordering::Acquire) == FROZEN {
-            self.observe_at(Some(self.shared.frames_played.load(Ordering::Acquire)));
-        }
+        self.log_callback_timing(self.shared.frames_played.load(Ordering::Acquire), true);
     }
 
     fn buffered(&self) -> u64 {
@@ -193,19 +227,29 @@ impl Worker {
             .saturating_sub(self.shared.frames_consumed.load(Ordering::Acquire))
     }
 
-    fn log_underruns(&mut self) {
-        let underruns = self.shared.underruns.load(Ordering::Relaxed);
-        if underruns != self.diag.underruns {
-            tracing::debug!(
-                underruns,
-                buffered = self.buffered(),
-                pending_output = self.pipeline.has_output(),
-                since_last_write = ?self.diag.last_write.elapsed(),
-                since_flush = ?self.diag.flushed_at.map(|t| t.elapsed()),
-                "underrun"
-            );
-            self.diag.underruns = underruns;
-        }
+    fn log_callback_timing(&mut self, index: u64, closed: bool) {
+        let counts = CallbackCounts {
+            underruns: self.shared.underruns.load(Ordering::Relaxed),
+            late_callbacks: self.shared.late_callbacks.load(Ordering::Relaxed),
+        };
+        let Some(report) = self.diag.callbacks.poll(Instant::now(), counts, closed) else {
+            return;
+        };
+        let position = lock(&self.timeline).position_at(index);
+        tracing::info!(
+            status = ?report.status,
+            underruns = report.delta.underruns,
+            late_callbacks = report.delta.late_callbacks,
+            episode_underruns = report.total.underruns,
+            episode_late_callbacks = report.total.late_callbacks,
+            stream_max_callback_gap_us = self.shared.max_callback_gap_us.load(Ordering::Relaxed),
+            buffered_frames = self.buffered(),
+            pending_output = self.pipeline.has_output(),
+            paused = self.shared.paused.load(Ordering::Relaxed),
+            entry = position.map(|p| p.entry.0),
+            position_ms = position.map(|p| p.as_duration().as_millis() as u64),
+            "playback callback timing"
+        );
     }
 
     fn next_generation(&mut self) -> Generation {
@@ -223,28 +267,59 @@ impl Worker {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Play {
+                request,
                 track,
                 decoder,
                 frame,
             } => {
+                self.accept(request);
                 self.flush_all();
                 self.next = Next::None;
-                self.previous = None;
+                self.seek_target = Some(track.clone());
                 self.gains.clear();
                 self.gains.insert(track.entry, sanitize_gain(track.gain));
                 self.start_track(track, decoder, frame, true);
-                self.ensure_finishing();
             }
-            Command::SetNext(track) => self.set_next(track),
-            Command::TruncateAfter { track, reply } => {
+            #[cfg(feature = "test-support")]
+            Command::Settle(reply) => self.barrier = Some(reply),
+            #[cfg(feature = "test-support")]
+            Command::FailSpawn => self.fail_spawn = true,
+            Command::SetNext(request, after, track) => {
+                self.accept(request);
+                // Stop-limit settlement can deliver a rendered start on the
+                // control thread before observe() sees it. A plan for that
+                // play acknowledges the very same boundary.
+                if self
+                    .successor
+                    .as_ref()
+                    .is_some_and(|s| Some(s.track.entry) == after)
+                {
+                    self.commit_successor();
+                }
+                if let (Some(after), Some(current)) = (after, &self.seek_target)
+                    && after != current.entry
+                {
+                    self.events.refused(request, current.entry);
+                } else {
+                    self.set_next(track);
+                }
+            }
+            Command::TruncateAfter {
+                request,
+                track,
+                reply,
+            } => {
+                self.accept(request);
                 let result = self.truncate_after(track);
                 let _ = reply.send(result);
             }
             Command::Seek {
+                request,
                 entry,
                 frame,
                 token,
             } => {
+                self.accept(request);
                 let before = self.generation;
                 self.seek(entry, frame);
                 if self.generation != before {
@@ -252,6 +327,16 @@ impl Worker {
                 }
             }
             Command::SetGain { entry, gain } => self.set_gain(entry, gain),
+            Command::CheckpointLoudness => {
+                if let Some(tap) = self.current.as_ref().and_then(|active| active.tap.as_ref()) {
+                    tap.checkpoint();
+                }
+            }
+            Command::StopLoudness => {
+                if let Some(active) = &mut self.current {
+                    active.tap = None;
+                }
+            }
         }
     }
 
@@ -269,7 +354,8 @@ impl Worker {
                 Next::Ready { track, .. } => Some(track),
                 _ => None,
             },
-            self.previous.as_mut(),
+            self.seek_target.as_mut(),
+            self.successor.as_mut().map(|s| &mut s.track),
         ];
         for track in tracks.into_iter().flatten() {
             if track.entry == entry {
@@ -278,9 +364,9 @@ impl Worker {
         }
     }
 
-    /// New content is coming: any earlier end-of-stream no longer holds.
-    fn new_content(&mut self) {
-        self.epoch += 1;
+    /// Even a clear or a refusal supersedes an earlier drain.
+    fn accept(&mut self, request: RequestId) {
+        self.epoch = request.0;
         self.finishing = false;
         self.shared.end_of_stream.store(0, Ordering::Release);
     }
@@ -293,20 +379,23 @@ impl Worker {
         let generation = self.next_generation();
         self.shared.flush.flush_all(generation);
         self.pipeline.reset();
+        self.successor = None;
         self.current = None;
-        self.replaceable = None;
-        self.new_content();
     }
 
-    /// Once nothing is decoding, nothing is queued and no boundary can still be rewound,
-    /// drain the pipeline and let the stream end (EndOfQueue follows when it is heard).
-    fn ensure_finishing(&mut self) {
-        let idle =
-            self.current.is_none() && matches!(self.next, Next::None) && self.replaceable.is_none();
-        if !idle || self.finishing || self.shared.end_of_stream.load(Ordering::Acquire) != 0 {
+    /// Recheck commands before draining. An open is a real outstanding operation,
+    /// but a rewindable boundary cannot promise a start until its tail is flushed.
+    fn drain_if_idle(&mut self) {
+        if self.epoch == 0
+            || self.current.is_some()
+            || !matches!(self.next, Next::None)
+            || self.finishing
+            || self.shared.end_of_stream.load(Ordering::Acquire) != 0
+        {
             return;
         }
-        if let Err(err) = self.pipeline.finish() {
+        let tail = self.next_generation();
+        if let Err(err) = self.pipeline.drain(tail) {
             tracing::error!("finishing the stream: {err}");
         }
         self.finishing = true;
@@ -326,12 +415,18 @@ impl Worker {
     /// very start (a fresh one is already there).
     fn start_track_reusing(
         &mut self,
-        track: TrackRef,
+        mut track: TrackRef,
         mut decoder: Box<Decoder>,
         frame: u64,
         track_start: bool,
         reused: bool,
     ) {
+        let tap_request = track.loudness_tap.take();
+        if (!track_start || frame != 0)
+            && let Some(request) = &tap_request
+        {
+            request.discard();
+        }
         let skip_until = track.range_start() + frame;
         let mut next_frame = 0;
         let mut past_end = track
@@ -346,28 +441,44 @@ impl Worker {
                 Ok(Seek::Landed(landed)) => next_frame = landed as i64,
                 Ok(Seek::PastEnd) => past_end = true,
                 Err(err) => {
-                    self.fail(&track, err.to_string());
+                    self.failed(track.entry, err, false);
                     return;
                 }
             }
         }
         if past_end {
-            // Seeking at or beyond the end is reaching the end: go on to the next track,
-            // or end the queue (not a failure).
-            self.previous = Some(track);
-            if !self.start_next_if_ready() {
-                self.ensure_finishing();
+            if track_start && frame == 0 {
+                self.silent(track.entry);
+            } else {
+                // A user seek to the end remains an ordinary completion.
+                self.seek_target = Some(track);
             }
             return;
         }
-        lock(&self.notifications).paths.insert(
-            track.entry,
-            SignalPath::new(decoder.format(), self.output, self.share_mode),
-        );
+        // A path is consumed exactly once, when the first start is delivered.
+        // Seeking must not re-arm an already announced play.
+        if track_start {
+            lock(&self.notifications).paths.insert(
+                track.entry,
+                SignalPath::new(decoder.format(), self.output, self.share_mode),
+            );
+        }
         self.gains
             .entry(track.entry)
             .or_insert_with(|| sanitize_gain(track.gain));
         let generation = self.next_generation();
+        let tap = tap_request
+            .filter(|_| track_start && frame == 0)
+            .and_then(|request| {
+                let format = decoder.format();
+                let total = track
+                    .range
+                    .and_then(|r| r.end)
+                    .or(format.frames)
+                    .map(|end| end.saturating_sub(track.range_start()))
+                    .filter(|&frames| frames > 0);
+                request.start(format.sample_rate, decoder.loudness_channels()?, total)
+            });
         self.current = Some(Active {
             end: track.range.and_then(|r| r.end),
             track,
@@ -377,10 +488,11 @@ impl Worker {
             next_frame,
             track_start,
             began: false,
+            tap,
         });
     }
 
-    fn truncate_after(&mut self, mut track: TrackRef) -> Result<bool, String> {
+    fn truncate_after(&mut self, track: TrackRef) -> Result<bool, String> {
         let target = track.entry;
         let index = self.shared.frames_played.load(Ordering::Acquire);
         let actual = {
@@ -390,21 +502,31 @@ impl Worker {
         };
         // A manual Play/seek may still be finishing the flushed predecessor's declick.
         // It must not prevent guarding the newly accepted, not-yet-rendered instance.
-        let selected = self.replaceable.is_none()
-            && (self
-                .current
-                .as_ref()
-                .is_some_and(|a| a.track.entry == target)
-                || self
-                    .previous
-                    .as_ref()
-                    .is_some_and(|track| track.entry == target));
-        if actual.is_some_and(|entry| entry != target) && !selected {
+        let selected = self.seek_target.as_ref().is_some_and(|t| t.entry == target);
+        if !selected && actual != Some(target) {
             return Ok(false);
         }
-        if let Some((entry, generation)) = self.replaceable.filter(|(entry, _)| *entry != target) {
-            // Do not take replaceable or change any pipeline state until the renderer
-            // agrees that none of the successor's samples has been committed.
+        if self
+            .successor
+            .as_ref()
+            .is_some_and(|s| s.track.entry == target)
+        {
+            self.commit_successor();
+        } else if !self.cancel_successor()? {
+            return Ok(false);
+        }
+        self.next = Next::None;
+        Ok(true)
+    }
+
+    /// The flush CAS is the only decision about whether queued audio can be
+    /// replaced. Never discard the checkpoint before that decision.
+    fn cancel_successor(&mut self) -> Result<bool, String> {
+        let Some(s) = &self.successor else {
+            return Ok(true);
+        };
+        let (entry, generation) = (s.track.entry, s.generation);
+        if self.current.as_ref().is_none_or(|a| a.began) {
             let replacement = self.next_generation();
             if self
                 .shared
@@ -414,109 +536,81 @@ impl Worker {
             {
                 return Ok(false);
             }
-            let began = self
-                .current
-                .as_ref()
-                .is_none_or(|a| a.track.entry != entry || a.began);
-            if began
-                && !self
-                    .pipeline
-                    .rewind(generation)
-                    .map_err(|e| e.to_string())?
+            if !self
+                .pipeline
+                .rewind(generation)
+                .map_err(|e| e.to_string())?
             {
                 return Err("successor boundary no longer rewindable".into());
             }
-            if self
-                .current
-                .as_ref()
-                .is_some_and(|a| a.track.entry == entry)
-            {
-                self.current = None;
-            }
-            lock(&self.notifications).paths.remove(&entry);
-            self.gains.remove(&entry);
-            self.replaceable = None;
-            track.gain = self.gains.get(&target).copied().unwrap_or(track.gain);
-            self.previous = Some(track);
-            self.new_content();
-        } else if self
-            .current
-            .as_ref()
-            .is_some_and(|a| a.track.entry != target)
-        {
-            return Ok(false);
         }
-        self.next = Next::None;
-        // A committed target is no longer a replaceable successor itself.
-        if self.replaceable.is_some_and(|(entry, _)| entry == target) {
-            self.replaceable = None;
-        }
-        self.ensure_finishing();
+        self.current = None;
+        self.successor = None;
+        self.release(entry);
         Ok(true)
     }
 
+    fn release(&mut self, entry: EntryId) {
+        lock(&self.notifications).paths.remove(&entry);
+        self.gains.remove(&entry);
+    }
+
+    fn commit_successor(&mut self) {
+        if let Some(s) = self.successor.take() {
+            self.seek_target = Some(s.track);
+        }
+    }
+
     fn set_next(&mut self, track: Option<TrackRef>) {
-        if let Some((entry, generation)) = self.replaceable.take() {
-            // The previous set_next's track has started decoding but is not heard yet:
-            // replace it (partial flush).
-            let began = self
-                .current
-                .as_ref()
-                .is_none_or(|active| active.track.entry != entry || active.began);
-            if began {
-                let replacement = self.next_generation();
-                if self
-                    .shared
-                    .flush
-                    .flush_from(generation, replacement)
-                    .is_err()
-                {
-                    let _ = self.events.send(EngineEvent::NextAlreadyStarted { entry });
+        if let Some(s) = &self.successor {
+            let entry = s.track.entry;
+            match self.cancel_successor() {
+                Ok(true) => {}
+                result => {
+                    if let Err(err) = result {
+                        tracing::error!("partial flush: {err}");
+                    }
+                    self.commit_successor();
+                    self.events.refused(RequestId(self.epoch), entry);
                     return;
                 }
-                match self.pipeline.rewind(generation) {
-                    Ok(true) => {}
-                    Ok(false) => tracing::error!("partial flush: no boundary for {entry:?}"),
-                    Err(err) => tracing::error!("partial flush: {err}"),
-                }
             }
-            // Nothing of it reached the pipeline otherwise (condition 3): just drop it.
-            if self
-                .current
-                .as_ref()
-                .is_some_and(|a| a.track.entry == entry)
-            {
-                self.current = None;
-            }
-            lock(&self.notifications).paths.remove(&entry);
-            self.gains.remove(&entry);
-            self.new_content();
         }
         match track {
             Some(track) => {
                 self.gains.insert(track.entry, sanitize_gain(track.gain));
-                self.new_content();
-                self.open_token += 1;
-                let token = self.open_token;
+
+                let token = self.epoch;
                 let resolver = Arc::clone(&self.resolver);
                 let access = self.file_access.clone();
                 let opened = self.opened_tx.clone();
                 let uri = track.uri.clone();
+                let entry = track.entry;
                 self.next = Next::Opening {
                     token,
                     entry: track.entry,
                 };
                 // Opening can block on slow storage (prefetch thread).
-                let spawned = thread::Builder::new()
-                    .name("prefetch".into())
-                    .spawn(move || {
-                        let result = open_decoder(resolver.as_ref(), access.as_deref(), &uri);
-                        let _ = opened.send(Opened {
-                            token,
-                            track,
-                            result,
-                        });
-                    });
+                let spawn = || {
+                    thread::Builder::new()
+                        .name("prefetch".into())
+                        .spawn(move || {
+                            let result = open_decoder(resolver.as_ref(), access.as_deref(), &uri);
+                            let _ = opened.send(Opened {
+                                token,
+                                track,
+                                result,
+                            });
+                        })
+                };
+                #[cfg(feature = "test-support")]
+                let spawned = if std::mem::take(&mut self.fail_spawn) {
+                    Err(std::io::Error::other("injected spawn failure"))
+                } else {
+                    spawn()
+                };
+                #[cfg(not(feature = "test-support"))]
+                let spawned = spawn();
                 match spawned {
                     Ok(thread) => {
                         let mut threads = lock(&self.prefetch_threads);
@@ -526,14 +620,17 @@ impl Worker {
                         threads.push(thread);
                     }
                     Err(err) => {
-                        tracing::error!("cannot spawn prefetch thread: {err}");
+                        self.failed(
+                            entry,
+                            EngineError::Decode(format!("cannot spawn prefetch thread: {err}")),
+                            false,
+                        );
                         self.next = Next::None;
                     }
                 }
             }
             None => self.next = Next::None,
         }
-        self.ensure_finishing();
     }
 
     fn handle_opened(&mut self, opened: Opened) {
@@ -557,8 +654,7 @@ impl Worker {
             }
             Err(err) => {
                 self.next = Next::None;
-                self.fail(&track, err.to_string());
-                self.ensure_finishing();
+                self.failed(track.entry, err, false);
             }
         }
     }
@@ -569,15 +665,16 @@ impl Worker {
             .as_ref()
             .is_some_and(|a| a.track.entry == entry);
         if seeking_current {
-            let active = self.current.take().expect("checked above");
+            let mut active = self.current.take().expect("checked above");
+            active.tap = None;
             self.flush_all();
             self.start_track_reusing(active.track, active.decoder, frame, false, true);
-            self.ensure_finishing();
+
             return;
         }
         // The track still heard while its successor decodes: reopen it first, and only
         // then change any state.
-        let Some(previous) = self.previous.clone().filter(|t| t.entry == entry) else {
+        let Some(previous) = self.seek_target.clone().filter(|t| t.entry == entry) else {
             tracing::warn!("seek: {entry:?} is not playing");
             return;
         };
@@ -588,7 +685,9 @@ impl Worker {
         ) {
             Ok(decoder) => Box::new(decoder),
             Err(err) => {
-                self.fail(&previous, err.to_string());
+                // This reopen produced no PCM to drain. Keep the notification
+                // path for audio already rendered by the original decoder.
+                self.events.failed(previous.entry, Some(err), false);
                 return;
             }
         };
@@ -596,6 +695,7 @@ impl Worker {
         // dropped; core sets it again after the successor's TrackStarted.
         let mut reopen = None;
         if let Some(active) = self.current.take() {
+            drop(active.tap);
             let mut successor = active.decoder;
             match successor.seek(active.track.range_start()) {
                 Ok(_) => {
@@ -607,20 +707,30 @@ impl Worker {
                 Err(_) => reopen = Some(active.track),
             }
         }
+        if let Some(s) = self.successor.take()
+            && s.replayable
+            && matches!(self.next, Next::None)
+            && reopen.is_none()
+        {
+            reopen = Some(s.track);
+        }
         self.flush_all();
         self.start_track(previous, decoder, frame, false);
         if let Some(track) = reopen {
             self.set_next(Some(track));
         }
-        self.ensure_finishing();
     }
 
-    fn fail(&mut self, track: &TrackRef, reason: String) {
-        tracing::warn!("{}: {reason}", track.uri);
-        let _ = self.events.send(EngineEvent::TrackFailed {
-            entry: track.entry,
-            reason,
-        });
+    fn failed(&mut self, entry: EntryId, reason: EngineError, has_audio: bool) {
+        if !has_audio {
+            self.release(entry);
+        }
+        self.events.failed(entry, Some(reason), has_audio);
+    }
+
+    fn silent(&mut self, entry: EntryId) {
+        self.release(entry);
+        self.events.failed(entry, None, false);
     }
 
     /// Decodes one packet of the current track, or moves on to the next track.
@@ -631,13 +741,12 @@ impl Worker {
         let chunk = match active.decoder.next_chunk(&mut self.decoded) {
             Ok(Some(chunk)) => chunk,
             Ok(None) => {
-                self.track_ended();
+                let complete = active.end.is_none();
+                self.track_ended(complete);
                 return true;
             }
             Err(err) => {
-                let track = active.track.clone();
-                self.fail(&track, err.to_string());
-                self.track_ended();
+                self.fail_active(err);
                 return true;
             }
         };
@@ -653,9 +762,19 @@ impl Worker {
             .end
             .map_or(frames, |end| (end as i64 - first).clamp(0, frames));
         let reached_end = active.end.is_some_and(|end| first + frames >= end as i64);
+        if active.decoder.analysis_incomplete || self.stop.load(Ordering::Acquire) != RUNNING {
+            active.tap = None;
+        }
         if from < to {
+            let source_start = (first + from) as u64 - active.track.range_start();
+            let samples = &self.decoded[from as usize * channels..to as usize * channels];
+            // Use the same trimmed source PCM that enters the playback DSP.
+            if let Some(tap) = &mut active.tap
+                && ((!active.began && source_start != 0) || !tap.push(samples))
+            {
+                active.tap = None;
+            }
             if !active.began {
-                active.began = true;
                 let format = active.decoder.format();
                 let needs_dither = needs_dither(format, self.output);
                 let start = TrackStart {
@@ -663,39 +782,64 @@ impl Worker {
                     entry: active.track.entry,
                     source_rate: format.sample_rate,
                     source_channels: channels,
-                    source_start: (first + from) as u64 - active.track.range_start(),
-                    track_start: active.track_start,
+                    source_start,
+                    // An early seek invalidates the old segment. Carry its
+                    // pending start on the first frame of the new generation.
+                    track_start: active.track_start
+                        || lock(&self.notifications)
+                            .paths
+                            .contains_key(&active.track.entry),
                     needs_dither,
                 };
-                if let Err(err) = self.pipeline.begin(start) {
-                    let track = active.track.clone();
-                    self.fail(&track, err.to_string());
-                    self.track_ended();
+                if let Err(err) = self.pipeline.begin_after_drain(start, |tail| {
+                    self.shared.flush.flush_from(tail, start.generation).is_ok()
+                }) {
+                    self.fail_active(err);
                     return true;
                 }
+                #[cfg(feature = "test-support")]
+                lock(&self.timeline)
+                    .input_offsets
+                    .insert(active.track.entry, self.pipeline.input_offset());
+                active.began = true;
             }
-            let samples = &self.decoded[from as usize * channels..to as usize * channels];
             if let Err(err) = self.pipeline.push(samples) {
-                let track = active.track.clone();
-                self.fail(&track, err.to_string());
-                self.track_ended();
+                self.fail_active(err);
                 return true;
             }
         }
         if reached_end {
-            self.track_ended();
+            self.track_ended(true);
         }
         true
     }
 
-    fn track_ended(&mut self) {
-        if let Some(active) = self.current.take() {
-            self.previous = Some(active.track);
+    fn fail_active(&mut self, err: EngineError) {
+        let active = self.current.take().expect("failed while decoding");
+        let has_audio = active.began && self.pipeline.track_has_frames();
+        self.failed(active.track.entry, err, has_audio);
+        if !has_audio {
+            self.successor = None;
         }
-        // `replaceable` stays: a track shorter than the ring can end decoding before it
-        // is heard, and must still be replaceable until then.
-        if !self.start_next_if_ready() {
-            self.ensure_finishing();
+    }
+
+    fn track_ended(&mut self, complete: bool) {
+        let mut active = self.current.take().expect("end while decoding");
+        if let Some(s) = &mut self.successor {
+            s.replayable = true;
+        }
+        if active.track_start
+            && active.skip_until == active.track.range_start()
+            && (!active.began || !self.pipeline.track_has_frames())
+        {
+            self.successor = None;
+            self.silent(active.track.entry);
+        } else if complete
+            && !active.decoder.analysis_incomplete
+            && self.stop.load(Ordering::Acquire) == RUNNING
+            && let Some(tap) = active.tap.take()
+        {
+            tap.complete();
         }
     }
 
@@ -708,12 +852,13 @@ impl Worker {
         let Next::Ready { track, decoder } = std::mem::replace(&mut self.next, Next::None) else {
             unreachable!()
         };
-        let entry = track.entry;
         self.start_track(track, decoder, 0, true);
-        self.replaceable = self.current.as_ref().map(|a| (entry, a.generation));
-        if self.current.is_none() {
-            self.ensure_finishing();
-        }
+        self.successor = self.current.as_ref().map(|a| Successor {
+            track: a.track.clone(),
+            generation: a.generation,
+            replayable: false,
+        });
+
         true
     }
 
@@ -741,7 +886,6 @@ impl Worker {
                 .fetch_add(u64::from(segment.frames), Ordering::AcqRel);
             self.pipeline.advance(segment.frames as usize);
             progressed = true;
-            self.diag.last_write = Instant::now();
             if !self.diag.first_write_logged {
                 self.diag.first_write_logged = true;
                 tracing::debug!(
@@ -757,7 +901,12 @@ impl Worker {
             // Publish identity and epoch together under the notification lock. Closing
             // and observation must never associate an old drain with a new instance.
             let mut notifications = lock(&self.notifications);
-            notifications.end_entry = self.previous.as_ref().map(|track| track.entry);
+            notifications.end_entry = self
+                .successor
+                .as_ref()
+                .map(|s| &s.track)
+                .or(self.seek_target.as_ref())
+                .map(|t| t.entry);
             self.shared
                 .end_of_stream
                 .store(self.epoch, Ordering::Release);
@@ -766,11 +915,7 @@ impl Worker {
     }
 
     /// Turns renderer reports and the clock into events.
-    fn observe(&mut self) {
-        self.observe_at(None);
-    }
-
-    fn observe_at(&mut self, final_index: Option<u64>) {
+    fn observe_at(&mut self, final_index: Option<u64>) -> u64 {
         let notifications = Arc::clone(&self.notifications);
         let mut notifications = lock(&notifications);
         let now = self.shared.now_ns();
@@ -807,7 +952,7 @@ impl Worker {
                 Next::None => None,
             };
             let current = self.current.as_ref().map(|a| a.track.entry);
-            let previous = self.previous.as_ref().map(|t| t.entry);
+            let previous = self.seek_target.as_ref().map(|t| t.entry);
             let pipeline = &self.pipeline;
             self.gains.retain(|e, _| {
                 *e == entry
@@ -816,14 +961,15 @@ impl Worker {
                     || Some(*e) == previous
                     || pipeline.holds(*e)
             });
-            if self.replaceable.is_some_and(|(e, _)| e == entry) {
-                self.replaceable = None;
-                self.ensure_finishing();
+            if self
+                .successor
+                .as_ref()
+                .is_some_and(|s| s.track.entry == entry)
+            {
+                self.commit_successor();
             }
             if let Some(signal_path) = notifications.paths.remove(&entry) {
-                let _ = self
-                    .events
-                    .send(EngineEvent::TrackStarted { entry, signal_path });
+                self.events.started(entry, signal_path);
             }
         }
         // The end is reported once the last frame is heard, not merely rendered.
@@ -835,11 +981,11 @@ impl Worker {
             && (final_index.is_some() || now >= self.shared.tail_at_ns.load(Ordering::Acquire))
         {
             notifications.end_reported = self.epoch;
-            if let Some(entry) = notifications.end_entry {
-                let _ = self.events.send(EngineEvent::EndOfQueue { entry });
-            }
+            self.events
+                .ended(RequestId(self.epoch), notifications.end_entry);
         }
         #[cfg(test)]
         self.shared.test_observed_ns.store(now, Ordering::Release);
+        index
     }
 }

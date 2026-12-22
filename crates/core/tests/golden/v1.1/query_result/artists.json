@@ -1,0 +1,20 @@
+{
+  "type": "artists",
+  "artists": [
+    {
+      "index_key": "M",
+      "name": "Miren Dalen",
+      "album_count": 2,
+      "track_count": 10
+    },
+    {
+      "index_key": "M",
+      "name": "Soren Glen & João Galveno",
+      "album_count": 1,
+      "track_count": 8
+    }
+  ],
+  "offset": 0,
+  "total": 230,
+  "next_offset": 2
+}
