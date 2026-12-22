@@ -114,6 +114,8 @@ impl FlushWord {
     /// The sole producer has not yet published any replacement segments.
     /// Close the suffix atomically, mark exactly the cancelled generations,
     /// then reopen it with a new version so an old commit CAS cannot succeed.
+    // The new name, `try_update`, is not in the oldest Rust we support.
+    #[allow(deprecated)]
     pub fn flush_from(
         &self,
         drop_from: Generation,

@@ -70,6 +70,8 @@ pub(crate) enum Owner {
 }
 
 impl Ownership {
+    // The new name, `try_update`, is not in the oldest Rust we support.
+    #[allow(deprecated)]
     pub fn claim(self: &Arc<Self>, owner: Owner) -> Option<Claim> {
         let bit = owner as u8;
         // The global decode gate already serializes scheduler and warming decodes.
